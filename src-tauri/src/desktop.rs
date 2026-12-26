@@ -317,6 +317,7 @@ fn valid(op: &str, a: &V) -> bool {
                 | "autoResetOnWeeklyLimit"
                 | "autoRefreshQuota"
                 | "wakeEnabled"
+                | "wakeAllPlus"
                 | "wakeWeekdays"
                 | "tokenKeepAlive"
                 | "restartAfterSwitch" => v.is_boolean(),
@@ -568,9 +569,17 @@ pub fn launch() {
     let widget = has("--widget");
     let mut builder = tauri::Builder::default();
     if !isolated {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if app.state::<Shell>().ready.load(Ordering::SeqCst) {
-                let _ = windows::show(app, "main");
+                if args.iter().any(|a| a == "--codexauth-startup") {
+                    return;
+                }
+                let label = if args.iter().any(|a| a == "--widget") {
+                    "widget"
+                } else {
+                    "main"
+                };
+                let _ = windows::show(app, label);
             }
         }));
     }
@@ -650,10 +659,10 @@ pub fn launch() {
                 match app.state::<Engine>().call("start", json!([])).await {
                     Ok(_) => {
                         app.state::<Shell>().ready.store(true, Ordering::SeqCst);
-                        if quiet && !smoke && cfg!(target_os = "macos") {
+                        if quiet && !smoke {
                             return;
                         }
-                        let label = if widget || quiet { "widget" } else { "main" };
+                        let label = if widget { "widget" } else { "main" };
                         if windows::show(&app, label).is_err() {
                             startup_error(&app, "无法打开应用窗口。");
                         }
@@ -668,10 +677,14 @@ pub fn launch() {
         .run(move |app, event| {
             let _keep_profile = &temp;
             match event {
-                tauri::RunEvent::ExitRequested { api, .. }
+                tauri::RunEvent::ExitRequested { api, code, .. }
                     if !app.state::<Shell>().exiting.load(Ordering::SeqCst) =>
                 {
                     api.prevent_exit();
+                    // Closing the last WebView keeps the native tray available.
+                    if cfg!(windows) && code.is_none() && app.tray_by_id("status").is_some() {
+                        return;
+                    }
                     quit(app);
                 }
                 #[cfg(target_os = "macos")]
@@ -732,6 +745,7 @@ mod tests {
             json!({"wakeStart":1440}),
             json!({"wakeEnd":0}),
             json!({"wakeEnabled":1}),
+            json!({"wakeAllPlus":"all"}),
         ] {
             assert!(!valid("settings:update", &json!([bad])));
         }

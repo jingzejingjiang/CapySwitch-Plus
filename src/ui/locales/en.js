@@ -1,5 +1,13 @@
 (function (root) {
   const messages = {
+    "发送范围": "Send to",
+    "仅当前 Plus": "Current Plus only",
+    "所有已保存的 Plus（{0}）": "All saved Plus accounts ({0})",
+    "所有 Plus · 各自消耗额度": "All Plus · Uses each account’s quota",
+    "仅当前 Plus · 消耗额度": "Current Plus · Uses quota",
+    "逐个检查已保存的 Plus（含以后添加的账号），不切换当前登录。每个账号每天最多 4 次。": "Checks each saved Plus account, including future additions, without switching. Up to four times per account daily.",
+    "等待 {0} 到期": "Resets {0}",
+    "下次 {0}": "Next {0}",
     "仅 Plus · 消耗额度": "Plus only · Uses quota",
     "重置动态": "Reset news",
     "定时发送短消息": "Schedule a short prompt",
@@ -41,7 +49,8 @@
     "状态已变更": "State changed",
     "保存失败，已暂停": "Paused. Could not save.",
     "下次检查 {0}": "Next check {0}",
-    "需保持应用运行。上午 10 点前可补首条，其余节点最多补 15 分钟。": "Keep the app running. Catch up the first request before 10:00, other slots within 15 minutes.",
+    "登录时启动到托盘": "Start in tray at login",
+    "请保留托盘。开机或唤醒较晚时，只补查时段内最近一次。": "Keep the tray running. On startup or resume, check only the latest missed slot within your schedule.",
     "首条": "Start",
     "截止": "Stop",
     "仅工作日": "Weekdays",

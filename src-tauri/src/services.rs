@@ -161,6 +161,24 @@ pub fn run(a: &V) -> Result<V> {
     )
     .trim()))
 }
+pub(crate) fn clear_codex_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if ["CODEX_", "CHATGPT_", "OPENAI_"]
+            .iter()
+            .any(|prefix| k.to_string_lossy().to_uppercase().starts_with(prefix))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+pub(crate) fn start_server(mut cmd: Command, home: &Path, cwd: &Path) -> Result<Child> {
+    Ok(cmd
+        .current_dir(cwd)
+        .env("CODEX_HOME", home)
+        .args(["app-server", "--listen", "stdio://"])
+        .stdin(Stdio::piped())
+        .spawn()?)
+}
 pub fn stream(tx: &Sender, id: u64, event: &str, data: V) {
     let _ = tx.send(Event::Deliver(
         json!({"kind":"stream","id":id,"event":event,"data":data}),
@@ -192,22 +210,10 @@ impl Workers {
                 }
                 let mut cmd = command(exe);
                 if login {
-                    for (k, _) in std::env::vars_os() {
-                        if ["CODEX_", "CHATGPT_", "OPENAI_"]
-                            .iter()
-                            .any(|prefix| k.to_string_lossy().to_uppercase().starts_with(prefix))
-                        {
-                            cmd.env_remove(k);
-                        }
-                    }
+                    clear_codex_env(&mut cmd);
                     cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
                 }
-                let mut child = cmd
-                    .current_dir(dir)
-                    .env("CODEX_HOME", dir)
-                    .args(["app-server", "--listen", "stdio://"])
-                    .stdin(Stdio::piped())
-                    .spawn()?;
+                let mut child = start_server(cmd, dir, dir)?;
                 let stdout = child.stdout.take().unwrap();
                 self.children.insert(id, child);
                 let tx = tx.clone();

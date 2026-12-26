@@ -190,6 +190,7 @@ impl Core {
             s.sync = t + 30000;
             s.sync_at = now();
             if self.store.sync(None).unwrap_or(false) {
+                self.schedule.wake.next = 0;
                 self.cache = None;
                 self.changed()
             }

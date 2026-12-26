@@ -17,10 +17,10 @@
       if (!document.querySelector("#accountList")?.childElementCount) throw Error("Account list did not render");
       const tab = document.querySelector("#usageTab");
       if (tab) {
-        if (s.settings.wakeEnabled || s.settings.wakeStart !== 390 || s.settings.wakeEnd !== 1320)
+        if (s.settings.wakeAllPlus !== false || s.settings.wakeEnabled || s.settings.wakeStart !== 390 || s.settings.wakeEnd !== 1320)
           throw Error("Unexpected Beijing schedule");
-        const plan = await window.codexAuth.updateSettings({wakeStart:420,wakeEnd:1350,wakeWeekdays:true,wakeEnabled:true});
-        if (!plan.settings.wakeEnabled || plan.settings.wakeStart !== 420 || plan.settings.wakeEnd !== 1350 || !plan.settings.wakeWeekdays)
+        const plan = await window.codexAuth.updateSettings({wakeStart:420,wakeEnd:1350,wakeWeekdays:true,wakeEnabled:true,wakeAllPlus:true});
+        if (!plan.settings.wakeAllPlus || !plan.settings.wakeEnabled || plan.settings.wakeStart !== 420 || plan.settings.wakeEnd !== 1350 || !plan.settings.wakeWeekdays)
           throw Error("Schedule did not round-trip");
         await window.codexAuth.updateSettings({wakeEnabled:false});
         const controls = document.querySelectorAll(".window-controls button:not([hidden])");

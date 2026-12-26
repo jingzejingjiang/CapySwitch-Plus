@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
 async function test() {
-  const init = "(" + installFixture.toString() + ")('0.1.0');" + `
+  const init = "(" + installFixture.toString() + ")('0.1.3');" + `
     const now = Date.now();
     panelFixture.snapshot.accounts[0].subscription = {activeUntil:new Date(now+864000000).toISOString()};
     panelFixture.quota.resetCredits = {source:"online-account",availableCount:1,checkedAt:new Date().toISOString()};
@@ -21,6 +21,11 @@ async function test() {
     const btn = name => page.locator("#wake"+name);
     const read = key => page.evaluate(key => panelFixture.snapshot.settings[key], key);
     await page.locator("#settingsBtn").click();
+    assert.equal(await page.locator("#loginItemControl").isVisible(),true);
+    await page.locator("#launchAtLogin").click();
+    assert.equal(await read("launchAtLogin"),true);
+    await page.locator("#launchAtLogin").click();
+    assert.equal(await read("launchAtLogin"),false);
     assert.equal(await btn("Enabled").isChecked(),false);
     assert.equal(await btn("Preview").textContent(), "北京时间 06:30 · 11:30 · 16:30 · 21:30");
     assert.equal(await btn("Editor").isVisible(),false);
@@ -31,6 +36,9 @@ async function test() {
     await page.waitForTimeout(450);
     await page.locator("#settingsDialog").screenshot({path:"output/playwright/wake-simple.png"});
     await btn("Edit").click();
+    assert.equal(await btn("Scope").inputValue(), "current");
+    assert.match(await btn("All").textContent(), /Plus（1）/);
+    await btn("Scope").selectOption("all");
     await btn("Start").fill("08:30");
     assert.match(await btn("Preview").textContent(), /08:30.*13:30.*18:30/);
     await btn("End").fill("07:30");
@@ -43,14 +51,17 @@ async function test() {
     await btn("Save").click();
     assert.equal(await btn("Editor").isVisible(),false);
     assert.equal(await read("wakeWeekdays"), true);
+    assert.equal(await read("wakeAllPlus"), true);
     assert.equal(await read("wakeStart"),420);
     assert.equal(await read("wakeEnd"),1350);
     await btn("Edit").click();
+    await btn("Scope").selectOption("current");
     await btn("Start").fill("08:30");
     await page.locator('[data-close-dialog="settingsDialog"]').click();
     await page.locator("#settingsBtn").click();
     assert.equal(await btn("Editor").isVisible(),false);
     assert.equal(await btn("Start").inputValue(),"07:00");
+    assert.equal(await btn("Scope").inputValue(),"all");
     await page.locator('[data-close-dialog="settingsDialog"]').click();
     await page.locator("#usageTab").click();
     await btn("News").click();

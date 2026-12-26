@@ -151,6 +151,16 @@ pub fn hide(w: &Window) -> Result<()> {
         emit(w, "mac-panel:visibility", &json!({"visible":false}))?
     }
     w.hide()?;
+    if cfg!(windows) && matches!(w.label(), "widget" | "main") && !w.state::<Shell>().smoke {
+        let shell = w.state::<Shell>();
+        if w.label() == "widget" {
+            shell.pinned.store(false, Ordering::Relaxed);
+            *shell.collapsed.lock().unwrap() = None;
+            *shell.resize.lock().unwrap() = None;
+            shell.redock.store(false, Ordering::Relaxed);
+        }
+        w.destroy()?;
+    }
     if cfg!(windows) && w.label() == "widget" {
         w.state::<Engine>().send("refreshMenu", json!([]));
     }

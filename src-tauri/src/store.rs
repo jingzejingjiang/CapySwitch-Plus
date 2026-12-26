@@ -73,7 +73,7 @@ pub fn config(s: &str) -> Result<String> {
     }
 }
 pub fn defaults() -> V {
-    json!({"language":"zh-CN","quotaMode":"local","launchAtLogin":false,"restartAfterSwitch":true,"autoRefreshQuota":true,"tokenKeepAlive":true,"wakeEnabled":false,"wakeStart":390,"wakeEnd":1320,"wakeWeekdays":false,"autoSwitchOnLimit":false,"autoSwitchCountdownSeconds":30,"autoResetOnWeeklyLimit":false,"autoSwitchEnabledAt":null,"widgetBounds":null,"recoveryCountdownPosition":null})
+    json!({"language":"zh-CN","quotaMode":"local","launchAtLogin":false,"restartAfterSwitch":true,"autoRefreshQuota":true,"tokenKeepAlive":true,"wakeEnabled":false,"wakeAllPlus":false,"wakeStart":390,"wakeEnd":1320,"wakeWeekdays":false,"autoSwitchOnLimit":false,"autoSwitchCountdownSeconds":30,"autoResetOnWeeklyLimit":false,"autoSwitchEnabledAt":null,"widgetBounds":null,"recoveryCountdownPosition":null})
 }
 pub struct Store {
     pub profile: Profile,
@@ -242,6 +242,20 @@ impl Store {
                 settings["autoSwitchEnabledAt"] = json!(ms())
             }
             index["settings"] = settings;
+            // Bind pre-0.1.2 global history to its original account only once.
+            if index["wakeRun"]["at"].is_number() && index["wakeRun"]["id"].is_null() {
+                index["wakeRun"]["id"] = index["activeAccountId"].clone();
+            }
+            let last = index["wakeRun"].clone();
+            let wait = index["wakeWait"].take();
+            for row in index["accounts"].as_array_mut().unwrap() {
+                if row["id"] == last["id"] && row["wakeRun"].is_null() {
+                    row["wakeRun"] = last.clone();
+                }
+                if row["id"] == wait["id"] && row["wakeWait"].is_null() {
+                    row["wakeWait"] = wait["at"].clone();
+                }
+            }
             if !index["deletedIdentityKeys"].is_array() {
                 index["deletedIdentityKeys"] = json!([])
             }

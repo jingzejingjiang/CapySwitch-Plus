@@ -1,4 +1,5 @@
 //! Beijing wall-clock slots, driven by the existing native scheduler.
+mod standby;
 use crate::{auth::*, engine::Core, login, online::Query, services, Result};
 use serde_json::{json, Value as V};
 use std::{
@@ -18,6 +19,7 @@ pub struct Wake {
     running: Option<Running>,
 }
 struct Running {
+    rpc: Option<std::sync::mpsc::Receiver<Result<()>>>,
     child: Child,
     account: String,
     cwd: tempfile::TempDir,
@@ -26,6 +28,15 @@ struct Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
+        if self.rpc.is_some() {
+            // Let the stdio server and its helpers close the temporary home on EOF.
+            for _ in 0..25 {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -33,7 +44,7 @@ impl Drop for Running {
     }
 }
 
-// Catch up a missed morning start before 10:00. Other slots have 15 minutes.
+// A late login or resume catches only the most recent slot, never the backlog.
 // Defer active windows to their actual reset within the selected hours.
 fn slot(t: i64, settings: &V, last: i64, deferred: i64) -> Option<i64> {
     let start = settings["wakeStart"].as_i64()?;
@@ -51,9 +62,7 @@ fn slot(t: i64, settings: &V, last: i64, deferred: i64) -> Option<i64> {
         let mut at = midnight + start * MIN;
         while at < stop && at < midnight + start * MIN + 4 * FIVE {
             let due = at.max(deferred);
-            let catch_up =
-                at == midnight + start * MIN && t < midnight + 600 * MIN && t < at + FIVE;
-            if due < stop && t < stop && due > last && (catch_up || t < due + 15 * MIN) {
+            if due < stop && t < stop && due > last && t < due + FIVE {
                 return Some(due);
             }
             at += FIVE;
@@ -101,7 +110,8 @@ fn decide(q: &V, t: i64) -> Action {
 }
 
 fn has_reply(cwd: &tempfile::TempDir) -> bool {
-    std::fs::metadata(cwd.path().join("reply")).is_ok_and(|m| m.is_file() && m.len() > 0)
+    std::fs::read_to_string(cwd.path().join("reply"))
+        .is_ok_and(|reply| reply.trim().eq_ignore_ascii_case("OK"))
 }
 
 // The desktop reader uses Windows Internet Settings. The bundled CLI can
@@ -135,21 +145,18 @@ fn local_proxy() -> Option<String> {
     (addr.ip().is_loopback() && addr.port() > 0).then(|| format!("http://{addr}"))
 }
 
-fn launch(home: &std::path::Path) -> Result<(Child, tempfile::TempDir)> {
+fn clean_command() -> Result<std::process::Command> {
     let exe = login::executable()?;
     let mut cmd = services::command(&exe);
     #[cfg(windows)]
     if let Some(url) = local_proxy() {
         cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url);
     }
-    for (k, _) in std::env::vars_os() {
-        if ["CODEX_", "CHATGPT_", "OPENAI_"]
-            .iter()
-            .any(|p| k.to_string_lossy().to_uppercase().starts_with(p))
-        {
-            cmd.env_remove(k);
-        }
-    }
+    services::clear_codex_env(&mut cmd);
+    Ok(cmd)
+}
+fn launch(home: &std::path::Path) -> Result<(Child, tempfile::TempDir)> {
+    let mut cmd = clean_command()?;
     let cwd = tempfile::tempdir()?;
     // Keep the empty working directory alive until the child exits.
     let child = cmd
@@ -185,78 +192,163 @@ fn launch(home: &std::path::Path) -> Result<(Child, tempfile::TempDir)> {
 }
 
 impl Core {
+    pub fn wake_busy(&self, id: &str) -> bool {
+        self.schedule
+            .wake
+            .running
+            .as_ref()
+            .is_some_and(|r| r.account == id)
+    }
     pub fn wake_status(&self) -> V {
         let w = &self.schedule.wake;
         let last = &self.store.index["wakeRun"];
         json!({"next":w.next,"state":w.status,"lastAt":last["at"],"result":last["result"]})
     }
-    fn wake_record(&mut self, at: i64, result: &str) -> Result<()> {
+    pub fn wake_for(&self, row: &V, t: i64) -> Option<i64> {
+        let s = &self.store.index["settings"];
+        if s["wakeEnabled"] != true
+            || plan(&row["identity"]) != "plus"
+            || row["needsReauth"] == true
+            || (s["wakeAllPlus"] != true && self.store.index["activeAccountId"] != row["id"])
+        {
+            return None;
+        }
+        let last = row["wakeRun"]["at"].as_i64().unwrap_or(0);
+        let wait = row["wakeWait"]
+            .as_i64()
+            .filter(|at| *at > last && *at > t - FIVE && *at <= t + FIVE + MIN)
+            .unwrap_or(0);
+        let mut at = slot(t, s, last, wait)?;
+        // A late catch-up can fall seconds before the next slot. Allow the
+        // 90 s turn and the first minute of rounded 0% usage to settle.
+        // Apply this only to an existing next slot, never create a retry.
+        let earliest = last.saturating_add(3 * MIN);
+        if at < earliest
+            && matches!(
+                text(&row["wakeRun"]["result"]),
+                "pending" | "sent" | "confirmed" | "changed" | "cli"
+            )
+        {
+            at = slot(t, s, last, earliest)?;
+        }
+        let day = (t + BJT).div_euclid(DAY);
+        if (last + BJT).div_euclid(DAY) == day && row["wakeRun"]["count"].as_u64().unwrap_or(0) >= 4
+        {
+            at = slot((day + 1) * DAY - BJT, s, last, 0)?;
+        }
+        Some(at)
+    }
+    fn wake_candidate(&self, t: i64) -> Option<(String, i64, bool)> {
+        self.store
+            .rows()
+            .iter()
+            .filter_map(|row| {
+                let at = self.wake_for(row, t)?;
+                Some((
+                    text(&row["id"]).to_owned(),
+                    at,
+                    row["wakeWait"].as_i64() == Some(at),
+                ))
+            })
+            .min_by_key(|entry| entry.1)
+    }
+    fn wake_record(&mut self, id: &str, at: i64, result: &str, wait: i64) -> Result<()> {
+        let i = self.store.pos(id)?;
         self.store.edit(|idx| {
-            idx["wakeWait"] = V::Null;
-            idx["wakeRun"] = json!({"at":at,"result":result});
+            let row = &mut idx["accounts"][i];
+            row["wakeWait"] = json!(wait);
+            if result != "active" {
+                let last = row["wakeRun"]["at"].as_i64().unwrap_or(0);
+                let same_day = (at + BJT).div_euclid(DAY) == (last + BJT).div_euclid(DAY);
+                let n = if same_day {
+                    row["wakeRun"]["count"].as_u64().unwrap_or(0)
+                } else {
+                    0
+                };
+                let count = n.saturating_add(u64::from(at != last));
+                row["wakeRun"] = json!({"at":at,"result":result,"count":count});
+                idx["wakeRun"] = json!({"at":at,"result":result,"id":id});
+            }
             Ok(())
         })
     }
-    fn wake_plan(&mut self, t: i64, deferred: i64, status: &'static str) {
-        let idx = &self.store.index;
-        let last = idx["wakeRun"]["at"].as_i64().unwrap_or(0);
-        self.schedule.wake.next = slot(t, &idx["settings"], last, deferred).unwrap_or(t + DAY);
+    fn wake_plan(&mut self, t: i64, status: &'static str) {
+        let candidate = self.wake_candidate(t);
+        self.schedule.wake.next = candidate.map_or(0, |c| c.1.max(t + 3000));
         self.schedule.wake.status = status;
         self.changed();
     }
-    fn wake_check(&mut self, t: i64) -> Result<Action> {
-        self.wake_check_with(t, ms, |core, id| core.online(id, Query::Wake), launch)
-    }
     fn wake_check_with(
         &mut self,
+        id: &str,
         t: i64,
         clock: impl Fn() -> i64,
         probe: impl FnOnce(&mut Self, &str) -> Result<V>,
         spawn: impl FnOnce(&std::path::Path) -> Result<(Child, tempfile::TempDir)>,
     ) -> Result<Action> {
         let revision = self.signal.load(Ordering::SeqCst);
-        let live = self.store.current()?;
-        if plan(&live.identity) != "plus" {
+        let (before, active) = self.context(id)?;
+        let all = self.store.setting("wakeAllPlus") == true;
+        if plan(&before.identity) != "plus"
+            || (!active && !all)
+            || active != (self.store.index["activeAccountId"] == id)
+        {
             return Ok(Action::Skip("account"));
         }
-        let pos = self.store.find(&live.key()).ok_or("missing")?;
-        let id = text(&self.store.rows()[pos]["id"]).to_owned();
-        if self.store.index["activeAccountId"] != id {
-            return Ok(Action::Skip("account"));
-        }
-        let q = probe(self, &id)?;
+        let q = probe(self, id)?;
         let action = decide(&q, clock());
         if action != Action::Send {
             return Ok(action);
         }
+        let (fresh, still_active) = self.context(id)?;
+        let row = &self.store.rows()[self.store.pos(id)?];
         if self.signal.load(Ordering::SeqCst) != revision
-            || self.store.current()?.key() != live.key()
-            || slot(clock(), &self.store.index["settings"], 0, t) != Some(t)
+            || fresh.key() != before.key()
+            || active != still_active
+            || plan(&fresh.identity) != "plus"
+            || (q["authFingerprint"].is_string() && q["authFingerprint"] != hash(&fresh.raw))
+            || (!active && plan(&q) != "plus")
+            || !matches!(self.wake_for(row,clock()),Some(at) if at<=t)
         {
             return Ok(Action::Skip("changed"));
         }
-        // Persist before spawning so crashes and restarts cannot repeat a send.
-        self.wake_record(t, "pending")?;
-        match spawn(&self.store.home) {
-            Ok((child, cwd)) => {
-                self.schedule.wake.running = Some(Running {
-                    child,
-                    account: id,
-                    cwd,
-                    deadline: ms() + 90_000,
-                    revision,
-                });
+        // Persist an account-specific claim before any subprocess can submit a turn.
+        self.wake_record(id, t, "pending", 0)?;
+        let result = if all {
+            standby::start(
+                &self.store.root,
+                &fresh,
+                id,
+                self.signal.clone(),
+                revision,
+                true,
+            )
+        } else {
+            spawn(&self.store.home).map(|(child, cwd)| Running {
+                child,
+                cwd,
+                rpc: None,
+                account: id.to_owned(),
+                deadline: ms() + 90_000,
+                revision,
+            })
+        };
+        match result {
+            Ok(r) => {
+                self.schedule.wake.running = Some(r);
                 Ok(Action::Send)
             }
             Err(_) => Ok(Action::Skip("cli")),
         }
     }
     pub fn cancel_wake_before_switch(&mut self) {
-        if self.schedule.wake.running.take().is_some() {
+        if let Some(r) = self.schedule.wake.running.take() {
+            let id = r.account.clone();
+            drop(r);
             let at = self.store.index["wakeRun"]["at"]
                 .as_i64()
                 .unwrap_or_else(ms);
-            let _ = self.wake_record(at, "changed");
+            let _ = self.wake_record(&id, at, "changed", 0);
         }
         self.schedule.wake.next = 0;
         self.schedule.wake.status = "";
@@ -276,11 +368,20 @@ impl Core {
             return;
         }
         if let Some(r) = &mut self.schedule.wake.running {
-            let mut result = match r.child.try_wait() {
-                _ if r.revision != self.signal.load(Ordering::SeqCst) => "changed",
-                Ok(Some(s)) if s.success() && has_reply(&r.cwd) => "sent",
-                Ok(None) if t < r.deadline => return,
-                _ => "cli",
+            let mut result = if let Some(rx) = &r.rpc {
+                match rx.try_recv() {
+                    _ if r.revision != self.signal.load(Ordering::SeqCst) => "changed",
+                    Ok(Ok(())) => "sent",
+                    Err(std::sync::mpsc::TryRecvError::Empty) if t < r.deadline => return,
+                    _ => "cli",
+                }
+            } else {
+                match r.child.try_wait() {
+                    _ if r.revision != self.signal.load(Ordering::SeqCst) => "changed",
+                    Ok(Some(s)) if s.success() && has_reply(&r.cwd) => "sent",
+                    Ok(None) if t < r.deadline => return,
+                    _ => "cli",
+                }
             };
             let id = r.account.clone();
             self.schedule.wake.running = None;
@@ -297,8 +398,8 @@ impl Core {
                     }
                 }
             }
-            let _ = self.wake_record(at, result);
-            self.wake_plan(ms(), wait, result);
+            let _ = self.wake_record(&id, at, result, wait);
+            self.wake_plan(ms(), result);
             return;
         }
         let review = self.store.setting("wakeReviewAt").as_i64().unwrap_or(0);
@@ -325,45 +426,41 @@ impl Core {
         if self.store.setting("wakeEnabled") != true
             || self.login.busy()
             || t < self.schedule.wake.next
+            || t < self.schedule.backoff
         {
             return;
         }
-        let last = self.store.index["wakeRun"]["at"].as_i64().unwrap_or(0);
-        let saved = &self.store.index["wakeWait"];
-        let deferred =
-            if self.schedule.wake.next == 0 && saved["id"] == self.store.index["activeAccountId"] {
-                saved["at"]
-                    .as_i64()
-                    .filter(|at| *at <= t + FIVE + MIN && *at > t - 15 * MIN)
-                    .unwrap_or(0)
-            } else {
-                self.schedule.wake.next
-            };
-        let Some(due) = slot(t, &self.store.index["settings"], last, deferred) else {
+        let Some((id, due, waiting)) = self.wake_candidate(t) else {
+            if self.schedule.wake.status != "account" {
+                self.schedule.wake.status = "account";
+                self.schedule.wake.next = 0;
+                self.changed();
+            }
             return;
         };
         if due > t {
-            self.wake_plan(t, deferred, if deferred > t { "active" } else { "ready" });
+            self.schedule.wake.next = due;
+            self.schedule.wake.status = if waiting { "active" } else { "ready" };
+            self.changed();
             return;
         }
-        match self.wake_check(t).unwrap_or(Action::Skip("unknown")) {
-            Action::Wait(reset) => {
-                let _ = self.store.edit(|idx| {
-                    idx["wakeWait"] = json!({"at":reset,"id":idx["activeAccountId"]});
-                    Ok(())
-                });
-                self.wake_plan(t, reset, "active");
+        let action = self
+            .wake_check_with(&id, t, ms, |core, id| core.online(id, Query::Wake), launch)
+            .unwrap_or(Action::Skip("unknown"));
+        let (reason, wait) = match action {
+            Action::Wait(reset) => ("active", reset),
+            Action::Skip(reason) => (reason, 0),
+            Action::Send => {
+                self.wake_plan(t, "pending");
+                return;
             }
-            Action::Skip(reason) => {
-                if self.wake_record(t, reason).is_err() {
-                    self.schedule.wake.next = t + FIVE;
-                    self.schedule.wake.status = "storage";
-                    self.changed();
-                } else {
-                    self.wake_plan(t, 0, reason)
-                }
-            }
-            Action::Send => self.wake_plan(t, 0, "pending"),
+        };
+        if self.wake_record(&id, t, reason, wait).is_err() {
+            self.schedule.wake.next = t + FIVE;
+            self.schedule.wake.status = "storage";
+            self.changed();
+        } else {
+            self.wake_plan(t, reason);
         }
     }
 }
@@ -371,6 +468,106 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_plus_requires_an_ok_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("reply");
+        assert!(!has_reply(&dir));
+        std::fs::write(&file, "error").unwrap();
+        assert!(!has_reply(&dir));
+        std::fs::write(&file, "OK\r\n").unwrap();
+        assert!(has_reply(&dir));
+    }
+    #[test]
+    fn late_catch_up_does_not_send_again_at_the_next_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Core::new(
+            None,
+            crate::engine::Profile {
+                home: dir.path().join("home"),
+                app_data: dir.path().join("app"),
+                isolated: true,
+                verify: false,
+                vault: None,
+            },
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        let s = &mut c.store.index["settings"];
+        s["wakeEnabled"] = json!(true);
+        s["wakeAllPlus"] = json!(true);
+        let next = midnight() + 690 * MIN;
+        let last = next - 10_000;
+        let mut row = json!({"id":"a","identity":{"planType":"plus"}});
+        assert_eq!(c.wake_for(&row, next), Some(next));
+        for result in ["pending", "sent", "confirmed", "changed", "cli"] {
+            row["wakeRun"] = json!({"at":last,"result":result});
+            assert_eq!(c.wake_for(&row, next), Some(last + 3 * MIN));
+        }
+        row["wakeWait"] = json!(last + FIVE);
+        assert_eq!(c.wake_for(&row, next), Some(last + FIVE));
+        row["wakeWait"] = V::Null;
+        c.store.index["settings"]["wakeEnd"] = json!(691);
+        assert_eq!(c.wake_for(&row, next), Some(midnight() + DAY + 390 * MIN));
+    }
+    #[test]
+    fn account_ledger_survives_restart_and_keeps_plus_independent() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = || crate::engine::Profile {
+            home: root.path().join("home"),
+            app_data: root.path().join("app"),
+            verify: false,
+            isolated: false,
+            vault: None,
+        };
+        let mut c = Core::new(
+            None,
+            profile(),
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        std::fs::create_dir_all(&c.store.root).unwrap();
+        let accounts = json!([
+            {"id":"p","identity":{"planType":"pro"}},
+            {"id":"a","identity":{"planType":"plus"}},
+            {"id":"b","identity":{"planType":"plus"}},
+            {"id":"r","identity":{"planType":"plus"},"needsReauth":true}
+        ]);
+        c.store.index["accounts"] = accounts;
+        c.store.index["activeAccountId"] = json!("p");
+        let t = midnight() + 390 * MIN;
+        c.update_settings(json!({"wakeEnabled":true})).unwrap();
+        assert!(c.wake_candidate(t).is_none());
+        c.update_settings(json!({"wakeAllPlus":true})).unwrap();
+        assert_eq!(c.wake_candidate(t).unwrap().0, "a");
+        c.wake_record("a", t, "pending", 0).unwrap();
+        assert_eq!(c.wake_candidate(t).unwrap().0, "b");
+        c.wake_record("a", t, "cli", 0).unwrap();
+        assert_eq!(c.store.rows()[1]["wakeRun"]["count"], 1);
+        c.wake_record("b", t, "active", t + MIN).unwrap();
+        let mut restarted = Core::new(
+            None,
+            profile(),
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        restarted.store.index =
+            serde_json::from_slice(&std::fs::read(c.store.root.join("accounts.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            restarted.wake_candidate(t + 5),
+            Some(("b".to_string(), t + MIN, true))
+        );
+        assert_eq!(
+            restarted.wake_for(&restarted.store.rows()[1], t + 5),
+            Some(t + FIVE)
+        );
+        assert!(restarted
+            .wake_for(&restarted.store.rows()[3], t + 5)
+            .is_none());
+        c.update_settings(json!({"wakeEnabled":false})).unwrap();
+        assert!(c.wake_candidate(t + MIN).is_none());
+    }
     #[test]
     fn plus_probe_waits_and_persists_before_launch() {
         let dir = tempfile::tempdir().unwrap();
@@ -391,17 +588,25 @@ mod tests {
         std::fs::write(c.store.home.join("auth.json"), crate::tests::auth("active")).unwrap();
         let row = c.store.current().unwrap().record("test");
         c.store.index["activeAccountId"] = row["id"].clone();
+        let id = text(&row["id"]).to_owned();
         c.store.rows_mut().push(row);
         c.update_settings(json!({"wakeEnabled":true})).unwrap();
         let t = midnight() + 390 * MIN;
         let usage = |used| json!({"limitId":"codex","planType":"plus","session":{"windowMinutes":300,"usedPercent":used,"resetsAt":(t+FIVE)/1000},"weekly":{"windowMinutes":10080,"usedPercent":2}});
         let waiting = c
-            .wake_check_with(t, || t, |_, _| Ok(usage(2)), |_| panic!("active window"))
+            .wake_check_with(
+                &id,
+                t,
+                || t,
+                |_, _| Ok(usage(2)),
+                |_| panic!("active window"),
+            )
             .unwrap();
         assert_eq!(waiting, Action::Wait(t + FIVE + 10000));
         assert!(c.store.index["wakeRun"].is_null());
         let changed = c
             .wake_check_with(
+                &id,
                 t,
                 || t,
                 |core, _| {
@@ -415,6 +620,7 @@ mod tests {
         let mut called = false;
         let failed = c
             .wake_check_with(
+                &id,
                 t,
                 || t,
                 |_, _| Ok(usage(0)),
@@ -451,9 +657,11 @@ mod tests {
         assert_ne!(plan(&live.identity), "plus");
         let row = live.record("test");
         core.store.index["activeAccountId"] = row["id"].clone();
+        let id = text(&row["id"]).to_owned();
         core.store.rows_mut().push(row);
         assert_eq!(
             core.wake_check_with(
+                &id,
                 ms(),
                 ms,
                 |_, _| panic!("unexpected network call"),
@@ -540,6 +748,7 @@ mod tests {
         );
         let (child, cwd) = launch(&core.store.home).unwrap();
         let mut r = Running {
+            rpc: None,
             child,
             cwd,
             deadline: ms() + 90_000,
@@ -601,11 +810,17 @@ mod tests {
         let d = midnight();
         let mut s = crate::store::defaults();
         assert_eq!(slot(d + 510 * MIN, &s, 0, 0), Some(d + 390 * MIN));
-        assert_eq!(slot(d + 600 * MIN, &s, 0, 0), Some(d + 690 * MIN));
+        assert_eq!(slot(d + 630 * MIN, &s, 0, 0), Some(d + 390 * MIN));
         assert_eq!(
             slot(d + 710 * MIN, &s, 0, d + 690 * MIN),
-            Some(d + 990 * MIN)
+            Some(d + 690 * MIN)
         );
+        let late = d + 815 * MIN;
+        assert_eq!(slot(late, &s, 0, 0), Some(d + 690 * MIN));
+        assert_eq!(slot(late + 1000, &s, late, 0), Some(d + 990 * MIN));
+        assert_eq!(slot(late, &s, 0, late + MIN), Some(late + MIN));
+        assert_eq!(slot(d + 1260 * MIN, &s, 0, 0), Some(d + 990 * MIN));
+        assert_eq!(slot(d + 360 * MIN, &s, 0, 0), Some(d + 390 * MIN));
         assert_eq!(slot(d + 1320 * MIN, &s, 0, 0), Some(d + DAY + 390 * MIN));
         s["wakeWeekdays"] = json!(true);
         assert_eq!(slot(d, &s, 0, 0), Some(d + 2 * DAY + 390 * MIN));

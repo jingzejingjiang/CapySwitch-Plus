@@ -193,6 +193,18 @@ impl Core {
         if self.store.profile.verify {
             return Err("只读核验禁止其他操作。".into());
         }
+        if matches!(
+            op,
+            "shutdown"
+                | "account:delete"
+                | "account:reauth"
+                | "account:import-current"
+                | "account:import-portable"
+                | "account:login-start"
+                | "codex:restart"
+        ) {
+            self.cancel_wake_before_switch();
+        }
         match op {
             "shutdown" => {
                 self.flush()?;

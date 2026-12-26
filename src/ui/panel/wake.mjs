@@ -13,11 +13,15 @@ let news = {}, editing = false, saving = false, checking = false, updating = fal
 try { news = JSON.parse(localStorage.getItem(cacheKey)) || {}; } catch { /* no cache */ }
 const current = snapshot => snapshot?.accounts?.find(a => a.isActive);
 const draft = () => ({
+  wakeAllPlus: el("Scope").value === "all",
   wakeStart: els.wakeStart.valueAsNumber / 60000,
   wakeEnd: els.wakeEnd.valueAsNumber / 60000,
   wakeWeekdays: els.wakeWeekdays.checked
 });
 function preview() {
+  const all = draft().wakeAllPlus;
+  el("ScopeNote").textContent = all ? t("所有 Plus · 各自消耗额度") : t("仅当前 Plus · 消耗额度");
+  el("Explain").textContent = all ? t("逐个检查已保存的 Plus（含以后添加的账号），不切换当前登录。每个账号每天最多 4 次。") : t("每 5 小时一次，最多 4 次。只用当前账号，已有窗口时顺延。");
   const { wakeStart: start, wakeEnd: end } = draft();
   const valid = Number.isInteger(start) && Number.isInteger(end) && start < end;
   const times = [];
@@ -68,8 +72,11 @@ function showNews(snapshot) {
 
 export function renderWake(snapshot) {
   const s = snapshot?.settings || {};
+  const count = (snapshot?.accounts || []).filter(a => a.planType?.toLowerCase() === "plus" && !a.needsReauth).length;
+  el("All").textContent = t("所有已保存的 Plus（{0}）", count);
   els.wakeEnabled.checked = s.wakeEnabled === true;
   if (!editing) {
+    el("Scope").value = s.wakeAllPlus === true ? "all" : "current";
     els.wakeStart.value = clock(s.wakeStart ?? 390);
     els.wakeEnd.value = clock(s.wakeEnd ?? 1320);
     els.wakeWeekdays.checked = !!s.wakeWeekdays;
@@ -84,13 +91,14 @@ export function renderWake(snapshot) {
   els.wakeStatus.textContent = [w?.state === "storage" ? labels.storage : "", s.wakeEnabled && w?.next ? t("下次检查 {0}", bj(w.next)) : "",
     s.wakeEnabled && w?.state === "active" ? labels.active : "",
     w?.lastAt ? bj(w.lastAt) + " " + (labels[w.result] || "—") : "",
-    t("需保持应用运行。上午 10 点前可补首条，其余节点最多补 15 分钟。")].filter(Boolean).join(" · ");
+    s.wakeEnabled && w?.state === "account" ? labels.account : "",
+    t("请保留托盘。开机或唤醒较晚时，只补查时段内最近一次。")].filter(Boolean).join(" · ");
   if (el("Dialog").open) showNews(snapshot);
 }
 
 export function wireWake(render) {
   const edit = () => { editing = true; preview(); };
-  for (const input of [els.wakeStart, els.wakeEnd, els.wakeWeekdays]) input.addEventListener("input", edit);
+  for (const input of [els.wakeStart, els.wakeEnd, els.wakeWeekdays, el("Scope")]) input.addEventListener("input", edit);
   function expand(open) {
     el("Editor").hidden = !open;
     el("Edit").setAttribute("aria-expanded", String(open));

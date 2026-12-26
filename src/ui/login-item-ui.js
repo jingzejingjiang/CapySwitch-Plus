@@ -4,17 +4,21 @@
   const toggle = document.querySelector("#launchAtLogin");
   const status = document.querySelector("#loginItemStatus");
   const t = (...args) => window.CodexI18n.t(...args);
+  const supported = ["win32", "darwin"].includes(api.platform);
   let checked = false;
   function render(snapshot) {
-    if (api.platform !== "darwin") return;
+    if (!supported) return;
     control.hidden = false;
+    const label = control.querySelector("span");
+    label.dataset.i18n = api.platform === "win32" ? "登录时启动到托盘" : "登录时启动";
+    label.textContent = t(label.dataset.i18n);
     checked = snapshot.settings?.launchAtLogin === true;
     toggle.checked = checked;
     status.textContent = snapshot.settings?.launchAtLoginStatus === "requires-approval"
       ? t("请在系统设置 → 通用 → 登录项中允许启动。") : "";
     status.hidden = !status.textContent;
   }
-  if (api.platform === "darwin") toggle.addEventListener("change", async () => {
+  if (supported) toggle.addEventListener("change", async () => {
     toggle.disabled = true;
     try { render(await api.updateSettings({ launchAtLogin: toggle.checked })); }
     catch (error) { toggle.checked = checked; status.textContent = t(error.message); status.hidden = false; }

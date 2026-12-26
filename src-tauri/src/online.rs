@@ -195,6 +195,9 @@ impl Core {
         mut get: impl FnMut(&Auth) -> Result<V>,
     ) -> Result<V> {
         self.flush()?;
+        if self.wake_busy(id) {
+            return Err("正在检查定时消息，请稍后再试。".into());
+        }
         let i = self.store.pos(id)?;
         let row = &self.store.rows()[i];
         if row["needsReauth"] == true {
@@ -207,7 +210,10 @@ impl Core {
         }
         let (mut auth, active) = self.context(id)?;
         // A queued desktop poll must never turn into a standby request after a switch.
-        if (matches!(query, Query::Review | Query::Wake) && !active)
+        let allow_standby_wake = self.store.setting("wakeEnabled") == true
+            && self.store.setting("wakeAllPlus") == true
+            && plan(&auth.identity) == "plus";
+        if (!active && (query == Query::Review || (query == Query::Wake && !allow_standby_wake)))
             || (query == Query::DesktopPoll && (!active || desktop.is_none()))
         {
             return Err("账号状态已改变。".into());
@@ -441,6 +447,42 @@ mod tests {
             "primary_window":{"used_percent":57,"limit_window_seconds":18000,"reset_after_seconds":100},
             "secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":200}
         }})
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn standby_quota_only_with_explicit_plus_scope() {
+        let (_dir, mut core, _) = fixture();
+        std::fs::create_dir_all(core.store.root.join("accounts")).unwrap();
+        let mut data: V = serde_json::from_str(&auth("backup")).unwrap();
+        data["last_refresh"] = now();
+        let saved = Auth::parse(data.to_string()).unwrap();
+        let row = saved.record("B");
+        let id = text(&row["id"]).to_owned();
+        std::fs::write(core.store.blob(&id), core.store.seal(&saved.raw).unwrap()).unwrap();
+        core.store.rows_mut().push(row);
+        let never = |_: &Auth| -> Result<V> { panic!("unexpected request") };
+        for enabled in [false, true] {
+            core.update_settings(json!({"wakeEnabled":enabled,"wakeAllPlus":!enabled}))
+                .unwrap();
+            assert!(core.online_with(&id, Query::Wake, None, never).is_err());
+        }
+        core.update_settings(json!({"wakeEnabled":true,"wakeAllPlus":true}))
+            .unwrap();
+        assert!(core.online_with(&id, Query::Review, None, never).is_err());
+        let q = core
+            .online_with(
+                &id,
+                Query::Wake,
+                Some(|_, _| panic!("desktop queried for backup")),
+                |a| {
+                    assert!(a.key() == saved.key());
+                    Ok(json!({"status":200,"text":usage().to_string()}))
+                },
+            )
+            .unwrap();
+        assert_eq!(q["session"]["usedPercent"], 57.0);
+        assert!(core.store.current().unwrap().raw == auth("active"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "capyswitch-plus",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "private": true,
   "description": "Local Windows and macOS account switcher for Codex App.",
   "author": "jingzejingjiang",

@@ -31,9 +31,15 @@ impl Core {
                 patch["autoSwitchEnabledAt"] = json!(ms())
             }
         }
-        let wake_changed = ["wakeEnabled", "wakeWeekdays", "wakeStart", "wakeEnd"]
-            .iter()
-            .any(|k| patch.get(*k).is_some());
+        let wake_changed = [
+            "wakeEnabled",
+            "wakeAllPlus",
+            "wakeWeekdays",
+            "wakeStart",
+            "wakeEnd",
+        ]
+        .iter()
+        .any(|k| patch.get(*k).is_some());
         if wake_changed {
             let minute = |key: &str| {
                 patch
@@ -109,6 +115,9 @@ impl Core {
         let t = time(&r["accessTokenExpiresAt"]);
         if t > 0 {
             v["accessTokenExpired"] = json!(t <= ms())
+        }
+        if let Some(next) = self.wake_for(r, ms()) {
+            v["wake"] = json!({"next":next,"waiting":r["wakeWait"]==next,"lastAt":r["wakeRun"]["at"],"result":r["wakeRun"]["result"]});
         }
         v["quotaSnapshot"] = quota::public(r);
         v["nextQuotaCheck"] = self

@@ -65,6 +65,10 @@ function createCard(id) {
       : account.onlineQuotaStatus?.error ? quota ? t("更新失败 · 显示缓存") : t("更新失败")
         : q.quotaFreshnessLabel(quota, { compact: true, inline: true }));
     switched.title = account.reauthReason || q.quotaFailureDetail(account.onlineQuotaStatus) || q.quotaFreshnessLabel(quota);
+    if (account.wake?.next && !account.needsReauth && !account.onlineQuotaStatus?.error) {
+      const time = new Date(account.wake.next + 28800000).toISOString().slice(11, 16);
+      setText(switched, switched.textContent + " · " + (account.wake.waiting ? t("等待 {0} 到期", time) : t("下次 {0}", time)));
+    }
     metrics[0](quota?.session);
     metrics[1](quota?.weekly);
     setText(toggle, expanded ? t("收起") : t("详情"));

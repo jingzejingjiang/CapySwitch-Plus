@@ -208,19 +208,25 @@
           <div class="wake-settings">
             <div class="toggle-row">
               <div>
-                <label for="wakeEnabled"><span data-i18n="定时发送短消息">定时发送短消息</span> <small data-i18n="仅 Plus · 消耗额度">仅 Plus · 消耗额度</small></label>
+                <label for="wakeEnabled"><span data-i18n="定时发送短消息">定时发送短消息</span> <small id="wakeScopeNote"></small></label>
                 <small class="setting-note"><span id="wakePreview"></span>　<button type="button" class="text-link-btn" id="wakeEdit" aria-controls="wakeEditor" aria-expanded="false" data-i18n="调整">调整</button></small>
               </div>
               <input id="wakeEnabled" type="checkbox" aria-describedby="wakePreview" />
             </div>
             <div id="wakeEditor" hidden>
+              <label class="wake-scope"><span data-i18n="发送范围">发送范围</span>
+                <select id="wakeScope">
+                  <option value="current" data-i18n="仅当前 Plus">仅当前 Plus</option>
+                  <option value="all" id="wakeAll">所有已保存的 Plus</option>
+                </select>
+              </label>
               <div class="wake-controls">
                 <label><span data-i18n="首条">首条</span><input id="wakeStart" type="time" value="06:30" required /></label>
                 <label><span data-i18n="截止">截止</span><input id="wakeEnd" type="time" value="22:00" required /></label>
                 <label><input id="wakeWeekdays" type="checkbox" /><span data-i18n="仅工作日">仅工作日</span></label>
                 <button class="countdown-confirm" id="wakeSave" type="button" data-i18n="确定">确定</button>
               </div>
-              <small class="setting-note" data-i18n="每 5 小时一次，最多 4 次。只用当前账号，已有窗口时顺延。">每 5 小时一次，最多 4 次。只用当前账号，已有窗口时顺延。</small>
+              <small class="setting-note" id="wakeExplain"></small>
               <small id="wakeStatus" class="setting-note" role="status"></small>
             </div>
           </div>
