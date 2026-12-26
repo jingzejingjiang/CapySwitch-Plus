@@ -1,0 +1,651 @@
+//! Beijing wall-clock slots, driven by the existing native scheduler.
+use crate::{auth::*, engine::Core, login, online::Query, services, Result};
+use serde_json::{json, Value as V};
+use std::{
+    process::{Child, Stdio},
+    sync::atomic::Ordering,
+};
+
+const MIN: i64 = 60_000;
+const DAY: i64 = 1440 * MIN;
+const FIVE: i64 = 300 * MIN;
+const BJT: i64 = 480 * MIN;
+
+#[derive(Default)]
+pub struct Wake {
+    pub next: i64,
+    status: &'static str,
+    running: Option<Running>,
+}
+struct Running {
+    child: Child,
+    account: String,
+    cwd: tempfile::TempDir,
+    deadline: i64,
+    revision: u64,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// Catch up a missed morning start before 10:00. Other slots have 15 minutes.
+// Defer active windows to their actual reset within the selected hours.
+fn slot(t: i64, settings: &V, last: i64, deferred: i64) -> Option<i64> {
+    let start = settings["wakeStart"].as_i64()?;
+    let end = settings["wakeEnd"].as_i64()?;
+    if start < 0 || end <= start || end > 1440 {
+        return None;
+    }
+    let today = (t + BJT).div_euclid(DAY);
+    for day in today..=today + 7 {
+        if settings["wakeWeekdays"] == true && (day + 3).rem_euclid(7) >= 5 {
+            continue;
+        }
+        let midnight = day * DAY - BJT;
+        let stop = midnight + end * MIN;
+        let mut at = midnight + start * MIN;
+        while at < stop && at < midnight + start * MIN + 4 * FIVE {
+            let due = at.max(deferred);
+            let catch_up =
+                at == midnight + start * MIN && t < midnight + 600 * MIN && t < at + FIVE;
+            if due < stop && t < stop && due > last && (catch_up || t < due + 15 * MIN) {
+                return Some(due);
+            }
+            at += FIVE;
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Wait(i64),
+    Skip(&'static str),
+    Send,
+}
+fn decide(q: &V, t: i64) -> Action {
+    let s = &q["session"];
+    let w = &q["weekly"];
+    let Some((used, weekly)) = s["usedPercent"].as_f64().zip(w["usedPercent"].as_f64()) else {
+        return Action::Skip("unknown");
+    };
+    let reset = (s["resetsAt"].as_f64().unwrap_or_default() * 1000.) as i64;
+    if q["unknownWindow"] == true
+        || q["limitId"] != "codex"
+        || (!plan(q).is_empty() && plan(q) != "plus")
+        || s["windowMinutes"].as_f64() != Some(300.)
+        || w["windowMinutes"].as_f64() != Some(10080.)
+        || !(0.0..=100.0).contains(&used)
+        || !(0.0..=100.0).contains(&weekly)
+        || reset <= 0
+        || reset > t + FIVE + MIN
+    {
+        return Action::Skip("unknown");
+    }
+    if weekly >= 100. {
+        return Action::Skip("weekly");
+    }
+    // An unused bucket may show a moving now + 5 h reset even before use.
+    if reset > t && (used > 0. || reset < t + FIVE - MIN) {
+        return Action::Wait(reset + 10_000);
+    }
+    if used > 0. || q["allowed"] == false || q["limitReached"] == true {
+        return Action::Skip("blocked");
+    }
+    Action::Send
+}
+
+fn has_reply(cwd: &tempfile::TempDir) -> bool {
+    std::fs::metadata(cwd.path().join("reply")).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+// The desktop reader uses Windows Internet Settings. The bundled CLI can
+// require HTTPS_PROXY instead. Mirror only an enabled loopback proxy, never
+// credentials, remote hosts, PAC URLs or a replacement for explicit env vars.
+#[cfg(windows)]
+fn local_proxy() -> Option<String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    if ["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return None;
+    }
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    if key.get_value::<u32, _>("ProxyEnable").ok()? != 1 {
+        return None;
+    }
+    let excluded: String = key.get_value("ProxyOverride").unwrap_or_default();
+    if excluded
+        .to_ascii_lowercase()
+        .split(';')
+        .any(|s| s.contains("chatgpt") || s.contains("openai") || s == "*")
+    {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let addr = server.trim().parse::<std::net::SocketAddr>().ok()?;
+    (addr.ip().is_loopback() && addr.port() > 0).then(|| format!("http://{addr}"))
+}
+
+fn launch(home: &std::path::Path) -> Result<(Child, tempfile::TempDir)> {
+    let exe = login::executable()?;
+    let mut cmd = services::command(&exe);
+    #[cfg(windows)]
+    if let Some(url) = local_proxy() {
+        cmd.env("HTTPS_PROXY", &url).env("HTTP_PROXY", &url);
+    }
+    for (k, _) in std::env::vars_os() {
+        if ["CODEX_", "CHATGPT_", "OPENAI_"]
+            .iter()
+            .any(|p| k.to_string_lossy().to_uppercase().starts_with(p))
+        {
+            cmd.env_remove(k);
+        }
+    }
+    let cwd = tempfile::tempdir()?;
+    // Keep the empty working directory alive until the child exits.
+    let child = cmd
+        .env("CODEX_SQLITE_HOME", cwd.path())
+        .arg("exec")
+        .arg("--output-last-message")
+        .arg(cwd.path().join("reply"))
+        .current_dir(cwd.path())
+        .env("CODEX_HOME", home)
+        .args([
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--sandbox",
+            "read-only",
+            "--model",
+            "gpt-5.6-luna",
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "-c",
+            "cli_auth_credentials_store=\"file\"",
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "web_search=\"disabled\"",
+            "Reply only OK. Do not use tools or read any files.",
+        ])
+        .stdout(Stdio::null())
+        .spawn()?;
+    Ok((child, cwd))
+}
+
+impl Core {
+    pub fn wake_status(&self) -> V {
+        let w = &self.schedule.wake;
+        let last = &self.store.index["wakeRun"];
+        json!({"next":w.next,"state":w.status,"lastAt":last["at"],"result":last["result"]})
+    }
+    fn wake_record(&mut self, at: i64, result: &str) -> Result<()> {
+        self.store.edit(|idx| {
+            idx["wakeWait"] = V::Null;
+            idx["wakeRun"] = json!({"at":at,"result":result});
+            Ok(())
+        })
+    }
+    fn wake_plan(&mut self, t: i64, deferred: i64, status: &'static str) {
+        let idx = &self.store.index;
+        let last = idx["wakeRun"]["at"].as_i64().unwrap_or(0);
+        self.schedule.wake.next = slot(t, &idx["settings"], last, deferred).unwrap_or(t + DAY);
+        self.schedule.wake.status = status;
+        self.changed();
+    }
+    fn wake_check(&mut self, t: i64) -> Result<Action> {
+        self.wake_check_with(t, ms, |core, id| core.online(id, Query::Wake), launch)
+    }
+    fn wake_check_with(
+        &mut self,
+        t: i64,
+        clock: impl Fn() -> i64,
+        probe: impl FnOnce(&mut Self, &str) -> Result<V>,
+        spawn: impl FnOnce(&std::path::Path) -> Result<(Child, tempfile::TempDir)>,
+    ) -> Result<Action> {
+        let revision = self.signal.load(Ordering::SeqCst);
+        let live = self.store.current()?;
+        if plan(&live.identity) != "plus" {
+            return Ok(Action::Skip("account"));
+        }
+        let pos = self.store.find(&live.key()).ok_or("missing")?;
+        let id = text(&self.store.rows()[pos]["id"]).to_owned();
+        if self.store.index["activeAccountId"] != id {
+            return Ok(Action::Skip("account"));
+        }
+        let q = probe(self, &id)?;
+        let action = decide(&q, clock());
+        if action != Action::Send {
+            return Ok(action);
+        }
+        if self.signal.load(Ordering::SeqCst) != revision
+            || self.store.current()?.key() != live.key()
+            || slot(clock(), &self.store.index["settings"], 0, t) != Some(t)
+        {
+            return Ok(Action::Skip("changed"));
+        }
+        // Persist before spawning so crashes and restarts cannot repeat a send.
+        self.wake_record(t, "pending")?;
+        match spawn(&self.store.home) {
+            Ok((child, cwd)) => {
+                self.schedule.wake.running = Some(Running {
+                    child,
+                    account: id,
+                    cwd,
+                    deadline: ms() + 90_000,
+                    revision,
+                });
+                Ok(Action::Send)
+            }
+            Err(_) => Ok(Action::Skip("cli")),
+        }
+    }
+    pub fn cancel_wake_before_switch(&mut self) {
+        if self.schedule.wake.running.take().is_some() {
+            let at = self.store.index["wakeRun"]["at"]
+                .as_i64()
+                .unwrap_or_else(ms);
+            let _ = self.wake_record(at, "changed");
+        }
+        self.schedule.wake.next = 0;
+        self.schedule.wake.status = "";
+    }
+    pub fn review_limits(&mut self) -> Result<()> {
+        let a = self.store.current()?;
+        let pos = self.store.find(&a.key()).ok_or("请先保存当前登录。")?;
+        let id = text(&self.store.rows()[pos]["id"]).to_owned();
+        self.online(&id, Query::Review)?;
+        if self.store.current()?.key() == a.key() {
+            let _ = self.subscription(&id);
+        }
+        Ok(())
+    }
+    pub fn wake_tick(&mut self, t: i64) {
+        if self.store.profile.isolated || self.store.profile.verify {
+            return;
+        }
+        if let Some(r) = &mut self.schedule.wake.running {
+            let mut result = match r.child.try_wait() {
+                _ if r.revision != self.signal.load(Ordering::SeqCst) => "changed",
+                Ok(Some(s)) if s.success() && has_reply(&r.cwd) => "sent",
+                Ok(None) if t < r.deadline => return,
+                _ => "cli",
+            };
+            let id = r.account.clone();
+            self.schedule.wake.running = None;
+            let at = self.store.index["wakeRun"]["at"].as_i64().unwrap_or(t);
+            // A successful CLI exit alone does not prove a new usage window.
+            let mut wait = 0;
+            if result == "sent" {
+                if let Ok(q) = self.online(&id, Query::Wake) {
+                    if let Action::Wait(reset) = decide(&q, ms()) {
+                        if reset >= at + FIVE - MIN && reset <= at + FIVE + 3 * MIN {
+                            result = "confirmed";
+                            wait = reset;
+                        }
+                    }
+                }
+            }
+            let _ = self.wake_record(at, result);
+            self.wake_plan(ms(), wait, result);
+            return;
+        }
+        let review = self.store.setting("wakeReviewAt").as_i64().unwrap_or(0);
+        if review > 0 && t >= review && !self.login.busy() {
+            if self
+                .store
+                .edit(|idx| {
+                    idx["settings"]["wakeReviewAt"] = json!(0);
+                    idx["lastReview"] = json!({"at":t,"ok":false});
+                    Ok(())
+                })
+                .is_err()
+            {
+                return;
+            }
+            if t - review < 15 * MIN && self.review_limits().is_ok() {
+                let _ = self.store.edit(|idx| {
+                    idx["lastReview"]["ok"] = json!(true);
+                    Ok(())
+                });
+            }
+            self.changed();
+        }
+        if self.store.setting("wakeEnabled") != true
+            || self.login.busy()
+            || t < self.schedule.wake.next
+        {
+            return;
+        }
+        let last = self.store.index["wakeRun"]["at"].as_i64().unwrap_or(0);
+        let saved = &self.store.index["wakeWait"];
+        let deferred =
+            if self.schedule.wake.next == 0 && saved["id"] == self.store.index["activeAccountId"] {
+                saved["at"]
+                    .as_i64()
+                    .filter(|at| *at <= t + FIVE + MIN && *at > t - 15 * MIN)
+                    .unwrap_or(0)
+            } else {
+                self.schedule.wake.next
+            };
+        let Some(due) = slot(t, &self.store.index["settings"], last, deferred) else {
+            return;
+        };
+        if due > t {
+            self.wake_plan(t, deferred, if deferred > t { "active" } else { "ready" });
+            return;
+        }
+        match self.wake_check(t).unwrap_or(Action::Skip("unknown")) {
+            Action::Wait(reset) => {
+                let _ = self.store.edit(|idx| {
+                    idx["wakeWait"] = json!({"at":reset,"id":idx["activeAccountId"]});
+                    Ok(())
+                });
+                self.wake_plan(t, reset, "active");
+            }
+            Action::Skip(reason) => {
+                if self.wake_record(t, reason).is_err() {
+                    self.schedule.wake.next = t + FIVE;
+                    self.schedule.wake.status = "storage";
+                    self.changed();
+                } else {
+                    self.wake_plan(t, 0, reason)
+                }
+            }
+            Action::Send => self.wake_plan(t, 0, "pending"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plus_probe_waits_and_persists_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Core::new(
+            None,
+            crate::engine::Profile {
+                home: dir.path().join("home"),
+                app_data: dir.path().join("app"),
+                isolated: false,
+                verify: false,
+                vault: None,
+            },
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        std::fs::create_dir_all(&c.store.root).unwrap();
+        std::fs::create_dir_all(&c.store.home).unwrap();
+        std::fs::write(c.store.home.join("auth.json"), crate::tests::auth("active")).unwrap();
+        let row = c.store.current().unwrap().record("test");
+        c.store.index["activeAccountId"] = row["id"].clone();
+        c.store.rows_mut().push(row);
+        c.update_settings(json!({"wakeEnabled":true})).unwrap();
+        let t = midnight() + 390 * MIN;
+        let usage = |used| json!({"limitId":"codex","planType":"plus","session":{"windowMinutes":300,"usedPercent":used,"resetsAt":(t+FIVE)/1000},"weekly":{"windowMinutes":10080,"usedPercent":2}});
+        let waiting = c
+            .wake_check_with(t, || t, |_, _| Ok(usage(2)), |_| panic!("active window"))
+            .unwrap();
+        assert_eq!(waiting, Action::Wait(t + FIVE + 10000));
+        assert!(c.store.index["wakeRun"].is_null());
+        let changed = c
+            .wake_check_with(
+                t,
+                || t,
+                |core, _| {
+                    core.signal.fetch_add(1, Ordering::SeqCst);
+                    Ok(usage(0))
+                },
+                |_| panic!("account changing"),
+            )
+            .unwrap();
+        assert_eq!(changed, Action::Skip("changed"));
+        let mut called = false;
+        let failed = c
+            .wake_check_with(
+                t,
+                || t,
+                |_, _| Ok(usage(0)),
+                |_| {
+                    called = true;
+                    Err("CLI unavailable".into())
+                },
+            )
+            .unwrap();
+        assert!(called);
+        assert_eq!(failed, Action::Skip("cli"));
+        assert_eq!(c.store.index["wakeRun"]["at"], t);
+        c.wake_tick(t + 100);
+        assert_eq!(c.schedule.wake.next, t + FIVE);
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in non-Plus account"]
+    fn live_non_plus_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::new(
+            None,
+            crate::engine::Profile {
+                home: std::env::home_dir().unwrap().join(".codex"),
+                app_data: dir.path().to_owned(),
+                isolated: false,
+                verify: false,
+                vault: None,
+            },
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        let live = core.store.current().unwrap();
+        assert_ne!(plan(&live.identity), "plus");
+        let row = live.record("test");
+        core.store.index["activeAccountId"] = row["id"].clone();
+        core.store.rows_mut().push(row);
+        assert_eq!(
+            core.wake_check_with(
+                ms(),
+                ms,
+                |_, _| panic!("unexpected network call"),
+                |_| panic!("unexpected prompt")
+            )
+            .unwrap(),
+            Action::Skip("account")
+        );
+        assert!(core.schedule.wake.running.is_none());
+        assert!(core.store.index["wakeRun"].is_null());
+    }
+    // Explicit test only. It uses the current Plus login and a separate temporary
+    // CapySwitch store. Never switch accounts, touch the user's index or redeem a reset.
+    #[test]
+    #[ignore = "live Plus usage check, optional single chargeable prompt"]
+    fn live_active_window() {
+        use crate::engine::Profile;
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::home_dir().unwrap().join(".codex");
+        let mut core = Core::new(
+            None,
+            Profile {
+                home,
+                app_data: dir.path().to_owned(),
+                isolated: false,
+                verify: false,
+                vault: None,
+            },
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        std::fs::create_dir_all(&core.store.root).unwrap();
+        let live = core.store.current().unwrap();
+        assert_eq!(plan(&live.identity), "plus");
+        let row = live.record("test");
+        let id = text(&row["id"]).to_owned();
+        core.store.rows_mut().push(row);
+        core.store.index["activeAccountId"] = json!(id);
+        let q = core.online(&id, Query::Wake).unwrap();
+        let report = |q: &V| {
+            println!(
+                "source={} used={} weekly={} reset={} span={}",
+                q["source"],
+                q["session"]["usedPercent"],
+                q["weekly"]["usedPercent"],
+                q["session"]["resetsAt"],
+                q["session"]["windowMinutes"]
+            )
+        };
+        report(&q);
+        let t = ms();
+        let start = (t + BJT).rem_euclid(DAY) / MIN;
+        assert!(start < 1439);
+        let Action::Wait(at) = decide(&q, t) else {
+            panic!("Test requires a running window")
+        };
+        assert!(at > t + 5 * MIN);
+        core.update_settings(json!({"wakeEnabled":true,"wakeStart":start,"wakeEnd":1439}))
+            .unwrap();
+        core.wake_tick(t);
+        assert!(core.schedule.wake.running.is_none());
+        assert_eq!(core.schedule.wake.status, "active");
+        assert!(core.store.index["wakeRun"].is_null());
+        let next = core.schedule.wake.next;
+        core.schedule = crate::schedule::Schedule::new();
+        core.wake_tick(ms());
+        assert_eq!(core.schedule.wake.next, next);
+        core.review_limits().unwrap();
+        let snapshot = &core.store.rows()[0]["quotaSnapshot"];
+        println!("Reviewed current account. Weekly window present={}, reset count present={}, subscription expiry present={}",
+        snapshot["weekly"].is_object(),snapshot["resetCredits"]["availableCount"].is_number(),core.store.rows()[0]["subscription"]["activeUntil"].is_string()||core.store.rows()[0]["identity"]["subscription"]["activeUntil"].is_string());
+        assert!(core.store.index["wakeRun"].is_null());
+        println!("Live active slot skipped, restart preserved wait until {next}");
+        if std::env::var("CAPY_TEST_SINGLE_PROMPT").as_deref() != Ok("yes") {
+            return;
+        }
+        assert!(
+            q["session"]["usedPercent"].as_f64().unwrap() < 90.
+                && q["weekly"]["usedPercent"].as_f64().unwrap() < 95.
+        );
+        assert!(q["allowed"] != false && q["limitReached"] != true);
+        assert!(
+            live.expires > ms() + 10 * MIN && core.store.current().unwrap().key() == live.key()
+        );
+        let (child, cwd) = launch(&core.store.home).unwrap();
+        let mut r = Running {
+            child,
+            cwd,
+            deadline: ms() + 90_000,
+            revision: 0,
+            account: id.clone(),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: Running owns this process handle for the duration of the wait.
+            let outcome = unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    r.child.as_raw_handle(),
+                    90_000,
+                )
+            };
+            assert_eq!(outcome, 0, "CLI did not return in 90 seconds");
+        }
+        let status = r.child.wait().unwrap();
+        println!(
+            "CLI exit={:?}, reply_present={}",
+            status.code(),
+            has_reply(&r.cwd)
+        );
+        assert!(status.success() && has_reply(&r.cwd));
+        assert!(std::fs::read_to_string(r.cwd.path().join("reply"))
+            .unwrap()
+            .trim()
+            .eq_ignore_ascii_case("OK"));
+        println!("One real CLI reply verified as OK");
+        let after = core.online(&id, Query::Wake).unwrap();
+        report(&after);
+        assert!(
+            (after["session"]["resetsAt"].as_f64().unwrap()
+                - q["session"]["resetsAt"].as_f64().unwrap())
+            .abs()
+                < 30.
+        );
+    }
+    fn midnight() -> i64 {
+        time(&json!("2026-12-26T00:00:00+08:00"))
+    }
+    #[test]
+    fn four_slots_bjt_and_rollover() {
+        let d = midnight();
+        let s = crate::store::defaults();
+        assert_eq!(s["wakeEnabled"], false);
+        let mut last = 0;
+        for m in [390, 690, 990, 1290, 1830] {
+            let at = d + m * MIN;
+            assert_eq!(slot(at - 1, &s, last, 0), Some(at));
+            assert_eq!(slot(at, &s, last, at), Some(at));
+            assert_ne!(slot(at + 100, &s, at, 0), Some(at));
+            last = at;
+        }
+    }
+    #[test]
+    fn wake_late_and_weekends() {
+        let d = midnight();
+        let mut s = crate::store::defaults();
+        assert_eq!(slot(d + 510 * MIN, &s, 0, 0), Some(d + 390 * MIN));
+        assert_eq!(slot(d + 600 * MIN, &s, 0, 0), Some(d + 690 * MIN));
+        assert_eq!(
+            slot(d + 710 * MIN, &s, 0, d + 690 * MIN),
+            Some(d + 990 * MIN)
+        );
+        assert_eq!(slot(d + 1320 * MIN, &s, 0, 0), Some(d + DAY + 390 * MIN));
+        s["wakeWeekdays"] = json!(true);
+        assert_eq!(slot(d, &s, 0, 0), Some(d + 2 * DAY + 390 * MIN));
+        s["wakeEnd"] = json!(300);
+        assert_eq!(slot(d, &s, 0, 0), None);
+    }
+    #[test]
+    fn obey_server_then_cutoff() {
+        let d = midnight();
+        let s = crate::store::defaults();
+        let at = d + 690 * MIN;
+        assert_eq!(slot(at, &s, d + 391 * MIN, at + 35_000), Some(at + 35_000));
+        assert_eq!(
+            slot(at, &s, at - 1, d + 1321 * MIN),
+            Some(d + DAY + 390 * MIN)
+        );
+        assert_eq!(
+            slot(at + 35_000, &s, at - 1, at + 35_000),
+            Some(at + 35_000)
+        );
+    }
+    #[test]
+    fn account_guards_and_idle_bucket() {
+        let t = midnight();
+        let mut q = json!({"limitId":"codex","planType":"plus","session":{"windowMinutes":300,"usedPercent":0,"resetsAt":(t+FIVE)/1000},
+            "weekly":{"windowMinutes":10080,"usedPercent":2,"resetsAt":(t+DAY)/1000}});
+        assert_eq!(decide(&q, t), Action::Send);
+        q["session"]["usedPercent"] = json!(50);
+        assert_eq!(decide(&q, t), Action::Wait(t + FIVE + 10_000));
+        q["session"]["usedPercent"] = json!(0);
+        q["session"]["resetsAt"] = json!((t + MIN) / 1000);
+        assert_eq!(decide(&q, t), Action::Wait(t + MIN + 10000));
+        q["weekly"]["usedPercent"] = json!(100);
+        assert_eq!(decide(&q, t), Action::Skip("weekly"));
+        q["weekly"]["usedPercent"] = json!(0);
+        q["session"]["resetsAt"] = json!(t / 1000);
+        q["allowed"] = json!(false);
+        assert_eq!(decide(&q, t), Action::Skip("blocked"));
+        q["planType"] = json!("business");
+        assert_eq!(decide(&q, t), Action::Skip("unknown"));
+        assert_eq!(decide(&V::Null, t), Action::Skip("unknown"));
+    }
+}

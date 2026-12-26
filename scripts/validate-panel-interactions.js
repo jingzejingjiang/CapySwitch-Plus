@@ -1,0 +1,674 @@
+const { fixture } = require("./browser-fixture");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+
+// Render the production UI against isolated fixtures, never the app main process or real credentials.
+function installFixture(appVersion, platform = "win32") {
+  const quota = {
+    source: "online-account", checkedAt: new Date().toISOString(), planType: "plus",
+    session: { windowMinutes: 300, usedPercent: 20, resetsAt: Date.now() / 1000 + 7200 },
+    weekly: { windowMinutes: 10080, usedPercent: 40, resetsAt: Date.now() / 1000 + 86400 },
+  };
+  const accounts = [
+    { id: "current", displayName: "工作账号", email: "work@example.com", isActive: true, planType: "plus", quotaSnapshot: quota },
+    { id: "backup", displayName: "备用账号", email: "backup@example.com", planType: "business", quotaSnapshot: { ...quota, source: "account-cache" } },
+    { id: "reauth", displayName: "需要重新登录的账号", email: "login@example.com", needsReauth: true, reauthReason: "登录已失效", planType: "plus" },
+    { id: "unknown", displayName: "very-long-account-name-that-must-not-hide-the-account-actions@example.com", email: "very-long-account-name-that-must-not-hide-the-account-actions@example.com", planType: "business" },
+  ];
+  const usage = { tokenUsage: { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 }, scannedFiles: 2, totalFiles: 2, sessionsAnalyzed: 2, coverage: {} };
+  const fixture = window.panelFixture = {
+    snapshot: { platform, platformName: platform === "darwin" ? "macOS" : "Windows", current: { exists: true, email: "work@example.com" }, accounts,
+      authPath: "C:/example/.codex/auth.json", storeRoot: "C:/example/accounts", accountLogin: { state: "idle" },
+      settings: { language: localStorage.getItem("fixture.language") || "zh-CN", autoSwitchCountdownSeconds: Number(localStorage.getItem("fixture.countdown")) || 30,
+        restartAfterSwitch: true, autoSwitchOnLimit: false, autoResetOnWeeklyLimit: false }, autoRecovery: { state: "disabled" } },
+    quota, usage, calls: [], allTotalTokens: 9999,
+  };
+  const copy = (value) => structuredClone(value);
+  fixture.timers = new Set();
+  const start = window.setInterval;
+  const stop = window.clearInterval;
+  window.setInterval = (callback, delay, ...args) => {
+    const id = start(callback, delay, ...args);
+    if ([5000, 8000, 60000].includes(delay)) fixture.timers.add(id);
+    return id;
+  };
+  window.clearInterval = id => { fixture.timers.delete(id); stop(id); };
+  window.codexAuth = {
+    platform,
+    getState: async () => copy(fixture.snapshot),
+    getQuota: async (options) => { fixture.calls.push(["current-quota", options]); if (fixture.failQuota) throw new Error("quota unavailable"); return { quota: copy(fixture.quota), refreshError: options?.online && fixture.refreshError }; },
+    getDashboard: async () => { fixture.calls.push(["dashboard"]); return { quota: copy(fixture.quota), usage: copy(fixture.usage), scope: { since: new Date().toISOString() } }; },
+    getAllUsage: async () => { fixture.calls.push(["local-usage"]); return { ...copy(fixture.usage), tokenUsage: { totalTokens: fixture.allTotalTokens } }; },
+    getAllAccountsQuota: async () => ({ accounts: copy(fixture.snapshot.accounts) }),
+    checkAccountQuota: async (id) => { fixture.calls.push(["quota", id]); return { refreshed: true, reason: "已刷新" }; },
+    onStateChanged: (listener) => { fixture.notify = listener; },
+    getVersion: async () => appVersion,
+    fitMacPanel: async height => { fixture.panelHeight = height; },
+    checkForUpdates: async () => ({ ok: true, comparison: 0 }),
+    updateSettings: async (patch) => {
+      fixture.calls.push(["settings", patch]);
+      if (fixture.failSettings) throw new Error("设置保存失败");
+      Object.assign(fixture.snapshot.settings, patch);
+      if (patch.language) localStorage.setItem("fixture.language", patch.language);
+      if (patch.autoSwitchCountdownSeconds) localStorage.setItem("fixture.countdown", patch.autoSwitchCountdownSeconds);
+      return copy(fixture.snapshot);
+    },
+    updateAccount: async (id, patch) => { Object.assign(fixture.snapshot.accounts.find(a => a.id === id), patch); return copy(fixture.snapshot); },
+    switchAccount: async (id, options) => { fixture.calls.push(["switch", id, options]); return fixture.cancelSwitch ? { canceled: true } : copy(fixture.snapshot); },
+    deleteAccount: async (id) => { fixture.calls.push(["delete", id]); return copy(fixture.snapshot); },
+    reauthAccount: async (id) => { fixture.calls.push(["reauth", id]); return copy(fixture.snapshot); },
+    importCurrent: async (name) => { fixture.calls.push(["save", name]); return copy(fixture.snapshot); },
+    loginAccount: async (name) => { fixture.calls.push(["login", name]); fixture.snapshot.accountLogin = { state: "waiting", message: "请完成官方登录", canOpen: true, canCancel: true }; return copy(fixture.snapshot.accountLogin); },
+    cancelAccountLogin: async () => { fixture.snapshot.accountLogin = { state: "idle" }; return copy(fixture.snapshot.accountLogin); },
+    openAccountLogin: async () => copy(fixture.snapshot.accountLogin),
+    selectPortable: async () => { fixture.calls.push(["import-file"]); return { canceled: true }; },
+    cancelPortable: async () => {},
+    restartCodex: async () => { fixture.calls.push(["restart"]); },
+    showWidget: async () => {}, openPath: async () => {}, openAppLink: async () => {},
+    showMainWindow: async () => { fixture.calls.push(["main"]); },
+    hideWidget: async () => { fixture.calls.push(["hide"]); },
+  };
+  window.confirm = (message) => { fixture.confirmMessage = message; return false; };
+}
+
+// Exercise the real renderer with in-memory IPC. No account files or network.
+async function runBatchFixture(count) {
+  const accounts = Array.from({ length: count }, (_, i) => ({
+    id: "row-" + i, displayName: "private-" + i, quotaSnapshot: panelFixture.quota,
+  }));
+  panelFixture.snapshot.accounts = accounts;
+  await panelFixture.notify({ scope: "accounts" });
+  const grid = document.getElementById("allAccountsGrid");
+  const button = document.getElementById("overviewRefreshBtn");
+  const original = [...grid.children];
+  const { getAllAccountsQuota, checkAccountQuota, getState } = codexAuth;
+  let reads = 0, stateReads = 0, updates = 0;
+  codexAuth.getAllAccountsQuota = () => { reads++; return getAllAccountsQuota(); };
+  codexAuth.getState = () => { stateReads++; return getState(); };
+  codexAuth.checkAccountQuota = async id => {
+    const i = Number(id.slice(4));
+    const quotaSnapshot = { ...panelFixture.quota, session: { usedPercent: 33 } };
+    accounts[i].quotaSnapshot = quotaSnapshot;
+    await panelFixture.notify({ scope: "account-quota", id, patch: { quotaSnapshot } });
+    if (i === 0) await panelFixture.notify({ scope: "quota" });
+    if (original[i].querySelector(".all-account-meter span").style.width === "67%") updates++;
+    return { refreshed: true };
+  };
+  try {
+    await new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        if (!button.disabled) { observer.disconnect(); resolve(); }
+      });
+      observer.observe(button, { attributes: true, attributeFilter: ["disabled"] });
+      button.click();
+    });
+    return { reads, stateReads, updates, preserved: original.length === count &&
+      original.every((row, i) => grid.children[i] === row), hidden: !grid.textContent.includes("private-") };
+  } finally {
+    Object.assign(codexAuth, { getAllAccountsQuota, checkAccountQuota, getState });
+  }
+}
+
+// Exercise the actual Tauri initialization script before the first UI module.
+async function checkBridge(init, output) {
+  const channels = require("../src-tauri/src/channels.json");
+  const bridge = (await fs.readFile(path.join(__dirname, "../src-tauri/src/bridge.js"), "utf8"))
+    .replace("__PLATFORM__", "win32")
+    .replace("__PREFERENCES__", JSON.stringify({ "codexauth.overview.hideEmails": "true", "codex-auth-widget-opacity": "67", "codexauth.language": "en" }))
+    .replace("__CHANNELS__", JSON.stringify(channels));
+  const mock = `
+    localStorage.setItem("codexauth.language", "zh-CN");
+    window.panelFixture.snapshot.settings.language = "en";
+    const handlers = Object.fromEntries(Object.entries(${JSON.stringify(channels)})
+      .map(([key, op]) => [op, window.codexAuth[key]]));
+    window.ops = [];
+    window.maximized = false;
+    window.__TAURI_INTERNALS__ = {
+      async invoke(_, { op, args }) {
+        if (handlers[op]) return handlers[op](...args);
+        if (op === "window:is-maximized") return window.maximized;
+        if (op === "window:toggle-maximize") window.maximized = !window.maximized;
+        window.ops.push(op);
+      }
+    };
+  `;
+  const { page, errors, close } = await fixture(860, 620, init + mock + bridge +
+    '\nwindow.initialLanguage = localStorage.getItem("codexauth.language");');
+  try {
+    page.setDefaultTimeout(5000);
+    await page.goto("https://ui.test/index.html");
+    await page.waitForSelector('#overviewPrivacyBtn[aria-pressed="true"]', { state: "attached" });
+    assert.equal(await page.evaluate(() => window.initialLanguage), "en", "installer selection replaces stale language before render");
+    assert.equal(await page.evaluate(() => document.documentElement.lang), "en");
+    const bar = page.locator(".window-titlebar");
+    assert.deepEqual(await bar.boundingBox(), { x: 0, y: 0, width: 722, height: 32 });
+    assert.equal(await page.locator(".window-controls button:visible").count(), 3);
+    await page.screenshot({ path: path.join(output, "windows-titlebar.png"), clip: { x: 0, y: 0, width: 860, height: 100 } });
+    await bar.dblclick();
+    await page.click("#windowRestore");
+    await page.click("#windowMaximize");
+    await page.waitForSelector("#windowRestore");
+    await page.evaluate(() => { window.maximized = false; window.dispatchEvent(new Event("resize")); });
+    await page.waitForSelector("#windowMaximize");
+    await page.click("#windowMinimize");
+    await page.click("#windowClose");
+    assert.deepEqual(await page.evaluate(() => ops), ["window:drag", "window:toggle-maximize",
+      "window:toggle-maximize", "window:toggle-maximize", "window:minimize", "window:hide-main"]);
+    await page.evaluate(() => document.querySelector("#overviewPrivacyBtn").click());
+    await page.reload();
+    assert.equal(await page.evaluate(() => localStorage.getItem("codexauth.overview.hideEmails")), "false");
+    await page.goto("https://ui.test/widget.html");
+    await page.waitForFunction(() => document.querySelector("#opacityRange")?.value === "67");
+    await page.evaluate(() => localStorage.setItem("codex-auth-widget-opacity", "90"));
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#opacityRange")?.value === "90");
+    assert.deepEqual(errors, []);
+    console.log("Bridge validation passed for Windows window controls and preference migration.");
+  } finally {
+    await close();
+  }
+}
+
+async function run() {
+
+  const output = path.resolve(__dirname, "../output/playwright/panel");
+  await fs.mkdir(output, { recursive: true });
+  const version = require("../package.json").version;
+  const init = '(' + installFixture.toString() + ')(' + JSON.stringify(version) + ');';
+  await checkBridge(init, output);
+  let {page, errors, close} = await fixture(1040, 720, init);
+
+  const evaluate = code => new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`Renderer timed out: ${code.slice(0, 160)}`)), 10000);
+    page.evaluate(code).then(resolve, error => reject(new Error(`${error.message}\nEvaluation: ${code}\nRenderer: ${errors.join("\n")}`))).finally(() => clearTimeout(timeout));
+  });
+  const settle = () => evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  const click = async selector => {
+    await evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); if (!element) throw new Error('Missing control'); element.focus(); element.click(); })()`);
+    await settle();
+  };
+  const capture = async name => {
+    await evaluate("document.querySelector('#toast')?.classList.remove('show'); Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})))");
+    await fs.writeFile(path.join(output, `${name}.png`), await page.screenshot());
+  };
+  try {
+    if (!process.argv.includes("--mac-only")) {
+    await page.goto("https://ui.test/index.html");
+    await settle();
+    assert.equal(await evaluate("document.querySelectorAll('.account-card').length"), 4);
+    assert.equal(await evaluate(`(async () => {
+      const button = document.querySelector('[data-account-id=backup] .account-action.primary');
+      const card = button.closest('.account-card');
+      const previous = codexAuth.getState;
+      let reads = 0;
+      codexAuth.getState = async () => { reads++; return previous(); };
+      await Promise.all(Array.from({length: 40}, () => panelFixture.notify({scope:'accounts'})));
+      codexAuth.getState = previous;
+      return reads <= 2 && reads > 0 && button.isConnected && card === button.closest('.account-card');
+    })()`), true, "bursts coalesce and keep the original account controls");
+    assert.equal(await evaluate("document.querySelector('#accountLoginPanel').hidden"), true);
+    assert.equal(await evaluate("document.querySelector('[data-account-id=current] .account-action.primary') === null"), true);
+    assert.match(await evaluate("document.querySelector('[data-account-id=unknown] .account-quota-preview').textContent"), /--/);
+    assert.equal(await evaluate("document.querySelector('[data-account-id=reauth] .account-action.primary').textContent"), "重新登录");
+    for (const width of [860, 900, 1040]) {
+      await page.setViewportSize({width: width, height: 720}); await settle();
+      assert.equal(await evaluate("document.documentElement.scrollWidth > window.innerWidth"), false, `horizontal overflow at ${width}`);
+      assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.account-card')).filter(card => {
+        const main = card.querySelector('.account-main').getBoundingClientRect();
+        const quota = card.querySelector('.account-quota-preview').getBoundingClientRect();
+        const actions = card.querySelector('.account-actions').getBoundingClientRect();
+        return main.right > quota.left || quota.right > actions.left || actions.right > card.getBoundingClientRect().right;
+      }).map(card => card.dataset.accountId)`), [], `account columns overlap at ${width}`);
+      await capture(`accounts-${width}`);
+      await click('[data-account-id="backup"] .account-expand-cue');
+      assert.equal(await evaluate("document.documentElement.scrollWidth > window.innerWidth"), false, `expanded overflow at ${width}`);
+      await click('[data-account-id="backup"] .account-expand-cue');
+    }
+    await click('[data-account-id="backup"] .account-expand-cue');
+    assert.match(await evaluate("document.querySelector('#quota-details-backup').textContent"), /刷新额度/);
+    assert.equal(await evaluate("document.activeElement.classList.contains('account-expand-cue')"), true);
+    await click('[data-account-id="backup"] .account-more');
+    assert.equal(await evaluate("document.querySelector('#accountMenu').matches(':popover-open')"), true);
+    assert.equal(await evaluate("document.activeElement.id"), "accountDetailsBtn");
+    assert.equal(await evaluate("document.querySelector('#accountMenu').getBoundingClientRect().bottom <= innerHeight"), true);
+    await evaluate("panelFixture.snapshot.accounts[1].quotaSnapshot.session = {...panelFixture.quota.session, usedPercent: 25}; panelFixture.notify({scope: 'quota'})"); await settle();
+    assert.equal(await evaluate("document.querySelector('#accountMenu').matches(':popover-open')"), true, "background refresh keeps the open menu");
+    assert.equal(await evaluate("document.activeElement.id"), "accountDetailsBtn");
+    await page.keyboard.press("Escape");
+
+    await settle();
+    assert.equal(await evaluate("document.querySelector('#accountMenu').matches(':popover-open')"), false);
+    assert.equal(await evaluate("document.activeElement.classList.contains('account-more')"), true, "Escape restores menu invoker focus");
+    assert.match(await evaluate("document.querySelector('[data-account-id=backup] .account-quota-preview').textContent"), /剩余 75%/, "deferred quota renders on menu close");
+    await evaluate("panelFixture.notify({scope: 'quota'})"); await settle();
+    assert.equal(await evaluate("document.activeElement.classList.contains('account-more')"), true, "background refresh preserves account button focus");
+    await click('[data-account-id="backup"] .account-action.primary');
+    assert.deepEqual(await evaluate("panelFixture.calls.find(call => call[0] === 'switch')"), ["switch", "backup", { restartCodex: true }]);
+    await evaluate("panelFixture.cancelSwitch = true; document.querySelector('#toast').classList.remove('show')");
+    await click('[data-account-id="backup"] .account-action.primary');
+    assert.equal(await evaluate("document.querySelector('[data-account-id=backup] .account-action.primary').disabled"), false, "cancel restores the switch button");
+    assert.equal(await evaluate("document.querySelector('#toast').classList.contains('show')"), false, "cancel does not show a success toast");
+    assert.equal(await evaluate("document.querySelectorAll('.account-card').length"), 4, "cancel preserves the account list");
+    await evaluate("panelFixture.cancelSwitch = false");
+    await click('[data-account-id="backup"] .account-more');
+    await click('#renameAccountBtn');
+    await evaluate("document.querySelector('#renameInput').value = '备用工作账号'");
+    await evaluate(`(() => {
+      const read = codexAuth.getState;
+      const stale = structuredClone(panelFixture.snapshot);
+      codexAuth.getState = () => new Promise(resolve => {
+        panelFixture.finishRead = () => resolve(stale);
+        codexAuth.getState = read;
+      });
+      panelFixture.pending = panelFixture.notify({scope: 'accounts'});
+    })()`);
+    await click('#renameOk');
+    await evaluate("panelFixture.finishRead(); panelFixture.pending");
+    assert.equal(await evaluate("document.querySelector('[data-account-id=backup] .account-name').textContent"), "备用工作账号");
+    await click('[data-account-id="current"] .account-more');
+    await click('#deleteAccountBtn');
+    assert.match(await evaluate("document.querySelector('#confirmBody').textContent"), /退出当前登录、重启/);
+    assert.equal(await evaluate("document.activeElement.value"), "cancel");
+    await click('#confirmDialog [value="cancel"]');
+    assert.equal(await evaluate("panelFixture.calls.some(call => call[0] === 'delete')"), false);
+    await click('[data-account-id="reauth"] .account-action.primary');
+    assert.match(await evaluate("panelFixture.confirmMessage"), /不会中断当前 Codex/);
+    await click('[data-account-id="current"] .account-more');
+    await click('#reauthAccountBtn');
+    assert.match(await evaluate("panelFixture.confirmMessage"), /清除当前 Codex 登录/);
+
+    await click('#addAccountBtn');
+    await evaluate("document.querySelector('#displayNameInput').value = '新备注'");
+    await click('#importBtn');
+    assert.equal(await evaluate("document.querySelector('#addAccountDialog').open"), false);
+    assert.deepEqual(await evaluate("panelFixture.calls.find(call => call[0] === 'save')"), ["save", "新备注"]);
+    await click('#addAccountBtn'); await click('#loginAccountBtn');
+    assert.equal(await evaluate("document.querySelector('#accountLoginPanel').hidden"), false);
+    assert.equal(await evaluate("document.querySelector('#addAccountDialog').open"), false);
+    assert.equal(await evaluate("panelFixture.snapshot.current.email"), "work@example.com");
+    await click('#cancelAccountLoginBtn');
+    assert.equal(await evaluate("document.querySelector('#accountLoginPanel').hidden"), true);
+    await evaluate("panelFixture.snapshot.accountLogin = {state: 'done', message: '账号已添加，可在列表中选择切换；当前 Codex 登录未改变。'}; panelFixture.notify({scope: 'accounts'})");
+    assert.equal(await evaluate("document.querySelector('#accountLoginPanel').hidden"), true, "success explanations do not remain on the page");
+    await click('[popovertarget="transferMenu"]'); await click('#importCredentialsBtn');
+    assert.equal(await evaluate("panelFixture.calls.some(call => call[0] === 'import-file')"), true);
+    await click('[popovertarget="transferMenu"]'); await click('#exportCredentialsBtn');
+    await click('#exportScopeDialog [value="current"]');
+    assert.equal(await evaluate("document.querySelector('#transferDialog').open"), true);
+    await click('#transferCancel');
+
+    await click('#settingsBtn');
+    assert.equal(await evaluate("document.querySelector('#tokenKeepAlive').checked"), true);
+    await click('#tokenKeepAlive');
+    assert.equal(await evaluate("panelFixture.snapshot.settings.tokenKeepAlive"), false);
+    await click('#tokenKeepAlive');
+    assert.equal(await evaluate("panelFixture.snapshot.settings.tokenKeepAlive"), true);
+    assert.equal(await evaluate("document.querySelector('#autoResetOnWeeklyLimit').disabled"), true);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').disabled"), true);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "30");
+    await click('#autoSwitchOnLimit');
+    assert.equal(await evaluate("document.querySelector('#autoResetOnWeeklyLimit').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').disabled"), false);
+    await click('#countdownIncrease');
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "31");
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 30, "stepper changes stay unsaved until confirmed");
+    await click('#countdownDecrease');
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "30");
+    assert.equal(await evaluate("document.querySelector('#countdownConfirm').disabled"), true);
+    await evaluate("document.querySelector('#autoSwitchCountdownSeconds').focus(); document.querySelector('#autoSwitchCountdownSeconds').value = '45'; document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new Event('input', {bubbles: true})); document.querySelector('#autoSwitchCountdownSeconds').blur(); panelFixture.notify({scope: 'accounts'})"); await settle();
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "45", "background updates preserve an in-progress edit");
+    await evaluate("document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new Event('change', {bubbles: true}))"); await settle();
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 30, "blur and change never save without confirmation");
+    assert.match(await evaluate("document.querySelector('#countdownHelp').textContent"), /未保存.*30/);
+    await capture('settings-countdown-pending');
+    await click('#countdownConfirm');
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 45);
+    assert.equal(await evaluate("document.querySelector('#countdownConfirm').textContent"), "已保存");
+    assert.equal(await evaluate("document.querySelector('#countdownConfirm').disabled"), true);
+    await capture('settings-countdown-saved');
+    await evaluate("panelFixture.failSettings = true; document.querySelector('#autoSwitchCountdownSeconds').value = '60'; document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new Event('input', {bubbles: true}))");
+    await click('#countdownConfirm');
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "60", "failed save preserves the draft for retry");
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 45, "failed save preserves the effective duration");
+    assert.match(await evaluate("document.querySelector('#countdownHelp').textContent"), /未保存.*45/);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').disabled"), false);
+    await evaluate("panelFixture.failSettings = false");
+    const settingsCalls = await evaluate("panelFixture.calls.filter(call => call[0] === 'settings').length");
+    for (const invalid of ['', '0', '-1', '301', '1.5']) {
+      await evaluate(`document.querySelector('#autoSwitchCountdownSeconds').value = ${JSON.stringify(invalid)}; document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new Event('input', {bubbles: true}))`);
+      await click('#countdownConfirm');
+      assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 45);
+    }
+    assert.equal(await evaluate("panelFixture.calls.filter(call => call[0] === 'settings').length"), settingsCalls, "invalid duration never reaches settings persistence");
+    for (const [value, control] of [[1, '#countdownDecrease'], [300, '#countdownIncrease']]) {
+      await evaluate(`document.querySelector('#autoSwitchCountdownSeconds').value = '${value}'; document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new Event('input', {bubbles: true}))`);
+      assert.equal(await evaluate(`document.querySelector('${control}').disabled`), true, "stepper stops at the duration boundary");
+    }
+    await click('[data-close-dialog="settingsDialog"]'); await click('#settingsBtn');
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "45", "closing settings discards the unconfirmed draft");
+    await click('#countdownIncrease');
+    await evaluate("document.querySelector('#autoSwitchCountdownSeconds').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))"); await settle();
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchCountdownSeconds"), 46, "Enter explicitly confirms the draft");
+    await click('#countdownDecrease'); await click('#countdownConfirm');
+    assert.equal(await evaluate("document.querySelector('#autoRecoverySummary').textContent"), "自动切换：开启");
+    await click('#autoResetOnWeeklyLimit');
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoResetOnWeeklyLimit"), true);
+    await evaluate("panelFixture.failSettings = true"); await click('#restartAfterSwitch');
+    assert.equal(await evaluate("document.querySelector('#restartAfterSwitch').checked"), true);
+    assert.equal(await evaluate("document.querySelector('#settingsDialog .dialog-notice').textContent"), "设置保存失败");
+    await evaluate("panelFixture.failSettings = false; document.querySelector('#settingsDialog .dialog-notice').hidden = true");
+    await capture('settings');
+    await click('[data-close-dialog="settingsDialog"]');
+    assert.equal(await evaluate("document.activeElement.id"), "settingsBtn");
+    await evaluate("panelFixture.snapshot.autoRecovery = {state: 'attention', message: '上次用卡结果未确认'}; panelFixture.notify({scope: 'accounts'})"); await settle();
+    assert.equal(await evaluate("document.querySelector('#recoveryNotice').hidden"), false);
+    await evaluate("panelFixture.snapshot.platform = 'darwin'; panelFixture.notify({scope: 'accounts'})"); await settle();
+    assert.equal(await evaluate("!document.querySelector('#autoSwitchOnLimit').disabled && document.querySelector('#autoResetOnWeeklyLimit').disabled"), true);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#usageTab').checkVisibility()"), true);
+    assert.equal(await evaluate("document.querySelector('#widgetBtn').checkVisibility()"), false);
+    assert.equal(await evaluate("document.querySelectorAll('.account-quota-preview').length"), 4);
+    await evaluate("panelFixture.calls = []");
+    await click('#usageTab');
+    assert.equal(await evaluate("document.querySelector('#usagePage').classList.contains('active')"), true);
+    assert.equal(await evaluate("!!document.querySelector('.local-usage-section')"), false);
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "剩余 80%");
+    assert.equal(await evaluate("document.querySelector('#allAccountsSection').checkVisibility()"), true);
+    assert.equal(await evaluate("panelFixture.calls.some(c => ['dashboard','local-usage'].includes(c[0]))"), false);
+    await click('#statsRefreshBtn');
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'current-quota' && c[1]?.force === true)"), true);
+    await capture('mac-quota');
+    await evaluate("panelFixture.snapshot.platform = 'win32'; panelFixture.notify({scope: 'accounts'})"); await settle();
+
+    await click('#usageTab');
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "剩余 80%");
+    await evaluate("panelFixture.calls.length = 0; panelFixture.refreshError = '请稍后重试。'");
+    await click('#statsRefreshBtn');
+    assert.equal(await evaluate("document.querySelector('#toast').textContent"), "请稍后重试。");
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "剩余 80%");
+    await evaluate("panelFixture.refreshError = null; panelFixture.notify({scope:'quota'})");
+    assert.equal(await evaluate("panelFixture.calls.filter(c => c[0] === 'current-quota' && c[1]?.online).length"), 1, "only manual refresh requests online quota");
+    assert.equal(await evaluate("!!document.querySelector('#totalTokens')"), false);
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'local-usage')"), false);
+    assert.equal(await evaluate(`(async () => {
+      const card = document.querySelector('.all-account-card');
+      const meter = card.querySelector('.all-account-meter');
+      await panelFixture.notify({scope:'quota'});
+      return card.isConnected && meter.isConnected;
+    })()`), true, "quota updates reuse overview rows and meters");
+    assert.equal(await evaluate("panelFixture.timers.size"), 1);
+    await evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange'))");
+    assert.equal(await evaluate("panelFixture.timers.size"), 0, "hide stops dashboard polling");
+    await evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))");
+    assert.equal(await evaluate("panelFixture.timers.size"), 1, "show restarts exactly one timer");
+    await capture('usage');
+    await click('#settingsBtn');
+    await click('input[name="language"][value="en"]');
+    assert.equal(await evaluate("panelFixture.snapshot.settings.language"), "en");
+    assert.equal(await evaluate("document.documentElement.lang"), "en");
+    assert.equal(await evaluate("document.querySelector('#settingsTitle').textContent"), "Settings");
+    assert.equal(await evaluate("document.querySelector('label[for=autoSwitchCountdownSeconds]').textContent"), "Switch countdown");
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "45", "language changes preserve duration");
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "Remaining 80%", "language switch preserves known quota");
+    assert.equal(await evaluate("document.querySelector('#appVersion').textContent"), `v${require('../package.json').version}`);
+    assert.equal(await evaluate("document.querySelector('[data-account-id=backup] .account-name').textContent"), "备用工作账号", "user-provided names are not translated");
+    assert.match(await evaluate("document.querySelector('#autoRecoverySummary').textContent"), /^Auto-switch:/);
+    await evaluate("document.querySelectorAll('#settingsDialog details').forEach(details => { details.open = true; })"); await settle();
+    assert.deepEqual(await evaluate(`(() => {
+      const dialog = document.querySelector('#settingsDialog');
+      const content = dialog.querySelector('.dialog-content');
+      const heading = dialog.querySelector('.dialog-heading');
+      const close = dialog.querySelector('[data-close-dialog]');
+      const headingTop = heading.getBoundingClientRect().top;
+      const closeTop = close.getBoundingClientRect().top;
+      content.scrollTop = content.scrollHeight;
+      const closeBounds = close.getBoundingClientRect();
+      const result = { hidden: getComputedStyle(content).scrollbarWidth === 'none', scrollable: content.scrollTop > 0,
+        titleFixed: heading.getBoundingClientRect().top === headingTop,
+        closeFixed: closeBounds.top === closeTop,
+        closeClickable: close.contains(document.elementFromPoint(closeBounds.x + closeBounds.width / 2, closeBounds.y + closeBounds.height / 2)),
+        aboutVisible: dialog.querySelector('.about-actions').getBoundingClientRect().bottom <= content.getBoundingClientRect().bottom };
+      return result;
+    })()`), { hidden: true, scrollable: true, titleFixed: true, closeFixed: true, closeClickable: true, aboutVisible: true },
+      "scrolling settings keeps the header and close button fixed while reaching About");
+    await capture('settings-en-scrolled');
+    await click('[data-close-dialog="settingsDialog"]');
+    assert.equal(await evaluate("document.querySelector('#settingsDialog').open"), false, "close works after scrolling to the bottom");
+    await click('#settingsBtn');
+    await evaluate("document.querySelectorAll('#settingsDialog details').forEach(details => { details.open = false; }); panelFixture.snapshot.autoRecovery = {state: 'watching'}; panelFixture.notify({scope: 'accounts'})"); await settle();
+    await evaluate("document.querySelector('#settingsDialog .dialog-content').scrollTop = 0");
+    await evaluate("document.querySelector('input[name=language]:checked').focus()");
+    await page.keyboard.press("ArrowLeft");
+
+    await settle();
+    assert.equal(await evaluate("document.documentElement.lang"), "zh-CN", "language options support keyboard selection");
+    await click('input[name="language"][value="en"]');
+    assert.equal(await evaluate("document.querySelector('.language-option.active input').value"), "en");
+    await capture('settings-en');
+    await evaluate("panelFixture.failSettings = true"); await click('input[name="language"][value="zh-CN"]');
+    assert.equal(await evaluate("document.querySelector('input[name=language]:checked').value"), "en", "failed save restores the language selector");
+    assert.equal(await evaluate("document.documentElement.lang"), "en", "failed save keeps the current language");
+    assert.equal(await evaluate("document.querySelector('#settingsDialog .dialog-notice').textContent"), "Unable to save settings");
+    await evaluate("panelFixture.failSettings = false");
+    await click('[data-close-dialog="settingsDialog"]');
+    await capture('usage-en');
+    await click('#accountsTab');
+    for (const width of [860, 1040]) {
+      await page.setViewportSize({width: width, height: 720}); await settle();
+      assert.equal(await evaluate("document.documentElement.scrollWidth > innerWidth"), false, `English overflow at ${width}`);
+      assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.account-card')).filter(card => {
+        const quota = card.querySelector('.account-quota-preview').getBoundingClientRect();
+        const actions = card.querySelector('.account-actions').getBoundingClientRect();
+        return quota.right > actions.left || actions.right > card.getBoundingClientRect().right;
+      }).map(card => card.dataset.accountId)`), [], `English account columns overlap at ${width}`);
+      await capture(`accounts-en-${width}`);
+    }
+    await click('#settingsBtn');
+    await click('input[name="language"][value="zh-CN"]');
+    assert.equal(await evaluate("document.querySelector('#settingsTitle').textContent"), "设置");
+    await click('[data-close-dialog="settingsDialog"]');
+    await click('#usageTab');
+    await evaluate("panelFixture.failQuota = true; panelFixture.allTotalTokens = 5432"); await click('#statsRefreshBtn');
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "剩余 80%", "quota failure preserves last known quota");
+    await evaluate("panelFixture.failQuota = false");
+    await evaluate("if (document.getElementById('overviewPrivacyBtn').getAttribute('aria-pressed') !== 'true') document.getElementById('overviewPrivacyBtn').click()");
+    for (const count of [100, 500, 1000]) {
+      const result = await evaluate('(' + runBatchFixture.toString() + ')(' + count + ')');
+      assert.deepEqual(result, { reads: 2, stateReads: 0, updates: count, preserved: true, hidden: true });
+      console.log("Batch fixture:", count, "accounts,", result.reads, "overview reads,", result.updates, "live updates");
+    }
+    await click('#accountsTab');
+    await evaluate("panelFixture.snapshot.accounts = []; panelFixture.notify({scope: 'accounts'})"); await settle();
+    assert.match(await evaluate("document.querySelector('.empty-state').textContent"), /添加账号/);
+    await click('.empty-state button');
+    assert.equal(await evaluate("document.querySelector('#addAccountDialog').open"), true);
+    await click('[data-close-dialog="addAccountDialog"]');
+    await click('#settingsBtn');
+    await click('input[name="language"][value="en"]');
+    await page.reload(); await settle();
+    assert.equal(await evaluate("document.documentElement.lang"), "en", "saved language is restored on a new renderer");
+    assert.equal(await evaluate("document.querySelector('input[name=language]:checked').value"), "en");
+    assert.equal(await evaluate("document.querySelector('#settingsBtn').textContent"), "Settings");
+    await click('#settingsBtn');
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').value"), "45", "saved countdown is restored on a new renderer");
+    }
+    assert.deepEqual(errors, [], "renderer errors");
+    await close();
+    ({page, errors, close} = await fixture(1040, 720, `(${installFixture.toString()})(${JSON.stringify(require('../package.json').version)}, "darwin");
+      panelFixture.snapshot.settings.language = "zh-CN";
+      window.macIntervals = [];
+      const originalInterval = window.setInterval;
+      window.setInterval = (callback, delay) => { macIntervals.push({callback, delay}); return originalInterval(callback, delay); };
+      for (const method of ["resizeWidget", "getWidgetTopmost", "widgetPointerEnter", "widgetPointerLeave", "startWidgetResize", "getAllUsage"]) {
+        codexAuth[method] = async () => { throw new Error("Unexpected desktop/usage call: " + method); };
+      }`));
+    await page.goto("https://ui.test/index.html");
+    await settle();
+    await page.setViewportSize({width: 860, height: 620});
+    await evaluate("panelFixture.originalAccounts = panelFixture.snapshot.accounts;");
+    const showAccounts = async (count) => {
+      await evaluate(`panelFixture.snapshot.accounts = Array.from({length: ${count}}, (_, i) => ({
+        ...panelFixture.originalAccounts[i % panelFixture.originalAccounts.length], id: 'layout-' + i, isActive: i === 0,
+      })); panelFixture.notify({ scope: 'accounts' });`);
+      await settle();
+    };
+    for (const [tab, list, summary] of [
+      ['#accountsTab', '#accountList', '.current-account-bar'],
+      ['#usageTab', '#allAccountsGrid', '.quota-grid'],
+    ]) {
+      await click(tab);
+      await evaluate("Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})))");
+      const layout = () => evaluate(`(() => {
+        const list = document.querySelector('${list}');
+        return {
+          topbarY: document.querySelector('.topbar').getBoundingClientRect().top,
+          summaryY: document.querySelector('${summary}').getBoundingClientRect().top,
+          pageOverflow: document.documentElement.scrollHeight - innerHeight,
+          height: list.clientHeight, contentHeight: list.scrollHeight, scrollTop: list.scrollTop,
+        };
+      })()`);
+      await showAccounts(3);
+      const short = await layout();
+      assert.equal(short.height, short.contentHeight, `${tab}: three accounts fit naturally`);
+      await showAccounts(24);
+      const before = await layout();
+      assert.ok(before.height > short.height && before.height < before.contentHeight, `${tab}: many accounts fill the available height and scroll`);
+      if (tab === '#accountsTab') await click('[data-account-id=layout-0] .account-more');
+      await evaluate(`document.querySelector('${list}').scrollTop = document.querySelector('${list}').scrollHeight`);
+      await settle();
+      const after = await layout();
+      assert.ok(after.scrollTop > 0, `${tab}: can reach the last row`);
+      assert.equal(after.pageOverflow, 0, `${tab}: the document does not scroll`);
+      assert.equal(after.topbarY, before.topbarY, `${tab}: tabs stay in place`);
+      assert.equal(after.summaryY, before.summaryY, `${tab}: summary stays in place`);
+      assert.equal(await evaluate("document.querySelector('#accountMenu').matches(':popover-open')"), false);
+    }
+    await evaluate("panelFixture.snapshot.accounts = panelFixture.originalAccounts; panelFixture.notify({ scope: 'accounts' });");
+    await click('#accountsTab');
+    await click("#autoRecoverySummary");
+    assert.equal(await evaluate("document.querySelector('#settingsDialog').open"), true);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchOnLimit').checkVisibility()"), true);
+    await click("#autoSwitchOnLimit");
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchOnLimit"), true);
+    assert.equal(await evaluate("document.querySelector('#autoSwitchCountdownSeconds').disabled"), false);
+    await click("#autoSwitchOnLimit");
+    assert.equal(await evaluate("panelFixture.snapshot.settings.autoSwitchOnLimit"), false);
+    await page.goto("https://ui.test/widget.html");
+    await page.setViewportSize({width: 320, height: 560});
+    await settle();
+    assert.equal(await evaluate("document.body.classList.contains('mac-tray-panel')"), true);
+    assert.equal(await evaluate("document.querySelectorAll('.account-row').length"), 4);
+    assert.equal(await evaluate("document.querySelector('#sessionPercent').textContent"), "剩余 80%");
+    assert.equal(await evaluate("document.querySelector('#weeklyPercent').textContent"), "剩余 60%");
+    assert.equal(await evaluate("document.querySelector('[data-account-id=current] [data-action=switch]').disabled"), true);
+    assert.equal(await evaluate("document.querySelector('#pinBtn').checkVisibility()"), false);
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.widget-head')).webkitAppRegion"), "no-drag");
+    // CI macOS hosts can enable reduced transparency. Exercise both supported
+    // appearances explicitly rather than assuming the host's accessibility mode.
+    const cdp = await page.context().newCDPSession(page);
+    const media = async reduced => cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-transparency", value: reduced ? "reduce" : "no-preference" },
+        { name: "prefers-contrast", value: "no-preference" }, { name: "forced-colors", value: "none" }],
+    });
+    await media(false); await settle();
+    assert.notEqual(await evaluate("getComputedStyle(document.querySelector('.quota-card')).backgroundImage"), "none");
+    await media(true); await settle();
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.quota-card')).backgroundImage"), "none");
+    await media(false); await settle();
+    assert.equal(await evaluate("document.documentElement.scrollWidth > innerWidth"), false);
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.widget')).boxShadow"), "none");
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.accounts')).paddingLeft"), "6px");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.account-row')).filter(row => {
+      const label = row.querySelector('.account-label').getBoundingClientRect();
+      const actions = row.querySelector('.account-row-actions').getBoundingClientRect();
+      return label.right > actions.left || actions.right > row.getBoundingClientRect().right;
+    }).map(row => row.dataset.accountId)`), [], "compact account actions do not overlap long names");
+    await click('#refreshBtn');
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'current-quota' && c[1]?.force)"), true);
+    await evaluate(`(() => {
+      const backup = panelFixture.snapshot.accounts.find(account => account.id === 'backup');
+      backup.quotaSnapshot.resetCredits = { availableCount: 1, checkedAt: new Date(Date.now() - 86400000).toISOString(), source: 'online-account' };
+      codexAuth.checkAccountQuota = async id => {
+        panelFixture.calls.push(['quota', id]);
+        backup.quotaSnapshot.resetCredits = { availableCount: 0, checkedAt: new Date().toISOString(), source: 'online-account' };
+        return { refreshed: true, reason: '已刷新' };
+      };
+      panelFixture.notify({scope: 'accounts'});
+    })()`);
+    await settle();
+    await click('[data-account-id=backup]');
+    assert.match(await evaluate("document.querySelector('.account-quota-popover').textContent"), /剩余 80%/);
+    assert.equal(await evaluate("document.querySelector('.account-quota-popover .account-reset-credits').textContent"), "重置待刷新");
+    await click('.account-quota-popover [data-action=refresh-quota]');
+    assert.deepEqual(await evaluate("panelFixture.calls.find(c => c[0] === 'quota')"), ["quota", "backup"]);
+    assert.equal(await evaluate("document.querySelector('.account-quota-popover .account-reset-credits').textContent"), "重置 0 次");
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))"); await settle();
+    await click('[data-account-id=backup] [data-action=switch]');
+    assert.deepEqual(await evaluate("panelFixture.calls.find(c => c[0] === 'switch')"), ['switch', 'backup', {restartCodex: true}]);
+    await click('[data-account-id=reauth] [data-action=reauth]');
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'reauth' && c[1] === 'reauth')"), true);
+    await click('#settingsBtn');
+    assert.equal(await evaluate("document.querySelector('#settingsPanel').hidden"), false);
+    assert.equal(await evaluate("document.querySelector('#settingsPanel input[type=checkbox]')"), null);
+    await click('#settingsBtn');
+    await click('#mainBtn');
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'main')"), true);
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))"); await settle();
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'hide')"), true);
+    assert.equal(await evaluate("macIntervals.some(timer => timer.delay === 60000)"), false, "macOS receives the main process tick");
+    assert.equal(await evaluate("macIntervals.some(timer => timer.delay === 5000)"), false);
+    const callsBeforeHidden = await evaluate("panelFixture.calls.length");
+    await evaluate("Object.defineProperty(document, 'hidden', {configurable:true, value:true}); document.dispatchEvent(new Event('visibilitychange')); panelFixture.notify({scope:'quota'})");
+    await settle();
+    assert.equal(await evaluate("panelFixture.calls.length"), callsBeforeHidden, "hidden menu panel does not poll quota");
+    assert.equal(await evaluate("panelFixture.timers.size"), 0, "hidden menu panel removes its refresh timer entirely");
+    await evaluate("delete document.hidden");
+    const heights = [];
+    await evaluate("panelFixture.allAccounts = structuredClone(panelFixture.snapshot.accounts)");
+    for (const count of [0, 1, 3, 12]) {
+      await evaluate(`panelFixture.snapshot.accounts = Array.from({length:${count}}, (_, i) => ({...panelFixture.allAccounts[i % 4], id:'sized-'+i})); panelFixture.notify({scope:'accounts'})`);
+      await settle();
+      const desiredHeight = await evaluate("panelFixture.panelHeight");
+      heights.push(desiredHeight);
+      await page.setViewportSize({width: 320, height: Math.min(600, desiredHeight)}); await settle();
+      if (count === 3) {
+        assert.ok(await evaluate(`(() => {
+          const row = document.querySelector('.account-row:last-child').getBoundingClientRect();
+          return innerHeight - row.bottom < 32;
+        })()`), "three accounts have no empty lower block");
+        await capture('mac-menu-bar-3-accounts');
+      }
+      if (count === 12) assert.equal(await evaluate("document.querySelector('#accountList').scrollHeight > document.querySelector('#accountList').clientHeight"), true);
+    }
+    assert.ok(heights[1] <= heights[2] - 90 && heights[2] < heights[3], "height follows visible row count");
+    await evaluate("panelFixture.snapshot.accounts = panelFixture.allAccounts.slice(0,3); panelFixture.notify({scope:'accounts'})"); await settle();
+    await page.setViewportSize({width: 320, height: await evaluate("panelFixture.panelHeight")}); await settle();
+    await capture('mac-menu-bar');
+    await evaluate("document.body.classList.add('panel-closing')");
+    await evaluate("Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})))");
+    assert.equal(await evaluate("getComputedStyle(document.body).opacity"), "0");
+    await cdp.send("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+    assert.equal(await evaluate("getComputedStyle(document.body).transform"), "none");
+    await cdp.detach();
+    // The login setting remains available only in the main window; normal
+    // status has no explanatory paragraph, while actionable errors stay visible.
+    await page.goto("https://ui.test/index.html"); await settle();
+    await click('#settingsBtn');
+    assert.equal(await evaluate("document.querySelector('#loginItemStatus').hidden"), true);
+    assert.equal(await evaluate("document.querySelector('#restartAfterSwitchLabel').textContent"), "切换后重启");
+    await click('#launchAtLogin');
+    assert.equal(await evaluate("panelFixture.calls.some(c => c[0] === 'settings' && c[1].launchAtLogin === true)"), true);
+    await evaluate("panelFixture.failSettings = true"); await click('#launchAtLogin');
+    assert.equal(await evaluate("document.querySelector('#launchAtLogin').checked"), true);
+    assert.equal(await evaluate("document.querySelector('#loginItemStatus').hidden"), false);
+    assert.deepEqual(errors, [], "renderer errors");
+    console.log("Panel validation passed: requested layouts/interactions, shared macOS glass widget, quota cards/details, switch/reauth, manual refresh, anchored controls and no hidden quota polling. Mock APIs only.");
+    console.log(`Screenshots: ${output}`);
+  } finally {
+    await close();
+  }
+}
+
+module.exports = { installFixture };
+if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });

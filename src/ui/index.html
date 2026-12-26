@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>CapySwitch Plus</title>
+    <link rel="icon" href="./assets/codex-color.ico" sizes="any" />
+    <link rel="apple-touch-icon" href="./assets/codex-color.png" />
+    <link rel="stylesheet" href="./theme.css" />
+    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./glass.css" />
+  </head>
+  <body>
+    <header class="window-titlebar" aria-label="应用标题栏" data-i18n-aria-label="应用标题栏">
+      <img src="./assets/codex-monochrome.svg" alt="" />
+      <span>CapySwitch Plus</span>
+    </header>
+    <div class="window-controls">
+      <button id="windowMinimize" aria-label="最小化" data-i18n-aria-label="最小化" title="最小化" data-i18n-title="最小化">
+        <svg aria-hidden="true" viewBox="0 0 12 12"><path d="M1 6.5h10"/></svg>
+      </button>
+      <button id="windowMaximize" aria-label="最大化" data-i18n-aria-label="最大化" title="最大化" data-i18n-title="最大化">
+        <svg aria-hidden="true" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9"/></svg>
+      </button>
+      <button id="windowRestore" aria-label="还原" data-i18n-aria-label="还原" title="还原" data-i18n-title="还原" hidden>
+        <svg aria-hidden="true" viewBox="0 0 12 12"><path d="M3.5 3.5v-2h7v7h-2"/><rect x="1.5" y="3.5" width="7" height="7"/></svg>
+      </button>
+      <button id="windowClose" aria-label="关闭" data-i18n-aria-label="关闭" title="关闭" data-i18n-title="关闭">
+        <svg aria-hidden="true" viewBox="0 0 12 12"><path d="m1.5 1.5 9 9m0-9-9 9"/></svg>
+      </button>
+    </div>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <h1>CapySwitch Plus</h1>
+        </div>
+        <div class="top-actions">
+          <div class="page-tabs" role="tablist" aria-label="页面" data-i18n-aria-label="页面">
+            <button id="accountsTab" class="page-tab active" type="button" role="tab" aria-selected="true" data-i18n="账号">
+              账号
+            </button>
+            <button id="usageTab" class="page-tab" type="button" role="tab" aria-selected="false" data-i18n="额度">
+              额度
+            </button>
+          </div>
+          <button id="refreshBtn" class="icon-btn" title="刷新" data-i18n-title="刷新" aria-label="刷新" data-i18n-aria-label="刷新">↻</button>
+          <button data-windows-only id="widgetBtn" class="ghost-btn" data-i18n="浮窗">浮窗</button>
+          <button id="settingsBtn" class="ghost-btn" aria-haspopup="dialog" data-i18n="设置">设置</button>
+        </div>
+      </section>
+
+      <section id="accountsPage" class="page active">
+        <section class="current-account-bar">
+          <div class="current-account-identity">
+            <p class="label" data-i18n="当前登录">当前登录</p>
+            <h2 id="currentIdentity" data-i18n="读取中">读取中</h2>
+          </div>
+          <button id="autoRecoverySummary" class="status-link" aria-haspopup="dialog" data-i18n="自动切换：关闭">自动切换：关闭</button>
+        </section>
+        <p id="recoveryNotice" class="inline-notice" role="status" hidden></p>
+        <section class="account-toolbar">
+          <h2><span id="savedAccountsTitle" data-i18n="已保存账号">已保存账号</span> <span id="accountCount" class="count-label">0</span></h2>
+          <div class="toolbar-actions">
+            <button id="addAccountBtn" class="primary-btn" aria-haspopup="dialog" data-i18n="添加账号">添加账号</button>
+            <button class="ghost-btn" popovertarget="transferMenu" data-i18n="更多">更多</button>
+          </div>
+        </section>
+        <section id="accountLoginPanel" class="account-login-status" aria-live="polite" hidden>
+          <span id="accountLoginStatus"></span>
+          <button id="openAccountLoginBtn" class="ghost-btn" type="button" hidden data-i18n="重新打开登录页">重新打开登录页</button>
+          <button id="cancelAccountLoginBtn" class="ghost-btn" type="button" hidden data-i18n="取消登录">取消登录</button>
+        </section>
+        <p id="switchEffect" class="action-hint" data-i18n="切换账号将重启 Codex">切换账号将重启 Codex</p>
+        <div class="account-list scrolling-cards" id="accountList" role="region" aria-labelledby="savedAccountsTitle" tabindex="0"></div>
+      </section>
+
+      <section id="usagePage" class="page">
+        <section class="dashboard-panel">
+          <div class="section-head">
+            <div>
+              <h2 data-i18n="当前账号额度">当前账号额度</h2>
+            </div>
+            <div class="section-head-actions">
+            <button id="wakeNews" type="button" class="ghost-btn" aria-haspopup="dialog" data-i18n="重置动态">重置动态</button>
+              <button id="statsRefreshBtn" class="ghost-btn quota-refresh" data-i18n="刷新">刷新</button>
+            </div>
+          </div>
+
+          <div class="quota-grid">
+            <article class="quota-card">
+              <div class="quota-title">
+                <span id="sessionWindowTitle" data-i18n="5 小时额度">5 小时额度</span>
+                <strong id="sessionPercent">--</strong>
+              </div>
+              <div class="meter"><span id="sessionMeter"></span></div>
+              <p id="sessionReset" class="muted">--</p>
+            </article>
+            <article class="quota-card">
+              <div class="quota-title">
+                <span id="weeklyWindowTitle" data-i18n="周额度">周额度</span>
+                <strong id="weeklyPercent">--</strong>
+              </div>
+              <div class="meter"><span id="weeklyMeter"></span></div>
+              <p id="weeklyReset" class="muted">--</p>
+            </article>
+            <article class="quota-card">
+              <div class="quota-title">
+                <span data-i18n="套餐">套餐</span>
+                <strong id="planType">--</strong>
+              </div>
+              <p id="quotaSource" class="muted">--</p>
+              <p id="creditsInfo" class="muted">--</p>
+              <p id="resetCreditsInfo" class="muted" data-i18n="重置 --">重置 --</p>
+            </article>
+          </div>
+
+          <section class="all-accounts-section" id="allAccountsSection">
+            <div class="all-accounts-heading">
+              <p id="overviewTitle" class="usage-title" data-i18n="全部账号额度总览">全部账号额度总览</p>
+              <button id="overviewPrivacyBtn" class="privacy-toggle" type="button" aria-label="隐藏邮箱" data-i18n-aria-label="隐藏邮箱" aria-pressed="false" title="隐藏邮箱" data-i18n-title="隐藏邮箱">
+                <svg class="eye-open" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg class="eye-closed" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 3 18 18M10.6 5.1A12 12 0 0 1 12 5c6.5 0 10 7 10 7a20 20 0 0 1-3.1 4M6.2 6.2A21 21 0 0 0 2 12s3.5 7 10 7a12 12 0 0 0 5.1-1.2M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>
+              </button>
+              <div class="overview-refresh-group">
+                <span id="overviewRefreshStatus" class="overview-refresh-status" role="status" hidden></span>
+                <button id="overviewRefreshBtn" class="ghost-btn quota-refresh overview-refresh" type="button" data-i18n="刷新">刷新</button>
+              </div>
+            </div>
+            <div class="all-accounts-grid scrolling-cards" id="allAccountsGrid" role="region" aria-labelledby="overviewTitle" tabindex="0"></div>
+          </section>
+        </section>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="transferMenu" class="action-menu" popover aria-label="账号迁移" data-i18n-aria-label="账号迁移">
+      <button id="importCredentialsBtn" type="button" data-i18n="导入凭证文件">导入凭证文件</button>
+      <button id="exportCredentialsBtn" type="button" data-i18n="导出账号凭证">导出账号凭证</button>
+    </div>
+    <div id="accountMenu" class="action-menu" popover aria-label="账号操作" data-i18n-aria-label="账号操作">
+      <button id="accountDetailsBtn" type="button" data-i18n="查看详情">查看详情</button>
+      <button id="renameAccountBtn" type="button" data-i18n="重命名">重命名</button>
+      <button id="reauthAccountBtn" type="button" data-i18n="重新登录">重新登录</button>
+      <button id="deleteAccountBtn" class="menu-danger" type="button" data-i18n="删除账号">删除账号</button>
+    </div>
+    <dialog id="addAccountDialog" class="confirm-dialog" aria-labelledby="addAccountTitle">
+      <div class="dialog-content">
+        <div class="dialog-heading">
+          <h2 id="addAccountTitle" data-i18n="添加账号">添加账号</h2>
+          <button class="dialog-close" data-close-dialog="addAccountDialog" aria-label="关闭添加账号" data-i18n-aria-label="关闭添加账号">×</button>
+        </div>
+        <label for="displayNameInput" data-i18n="备注（选填）">备注（选填）</label>
+        <input id="displayNameInput" class="name-input dialog-input" placeholder="例如：工作账号" data-i18n-placeholder="例如：工作账号" autocomplete="off" />
+        <p class="small-copy" data-i18n="在官方页面登录后自动保存，不改变当前 Codex 登录。">在官方页面登录后自动保存，不改变当前 Codex 登录。</p>
+        <div class="dialog-actions">
+          <button id="importBtn" class="ghost-btn" data-i18n="保存当前登录">保存当前登录</button>
+          <button id="loginAccountBtn" class="primary-btn" data-i18n="登录新账号">登录新账号</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="wakeDialog" class="confirm-dialog" aria-labelledby="wakeTitle">
+      <div class="dialog-heading">
+        <h2 id="wakeTitle" data-i18n="重置动态">重置动态</h2>
+        <button class="dialog-close" data-close-dialog="wakeDialog" data-i18n-aria-label="关闭" aria-label="关闭" autofocus>×</button>
+      </div>
+      <div class="wake-info">
+        <button id="wakeTracker" class="text-link-btn">Reset Tracker ↗</button><span id="wakeEvent"></span>
+        <button id="wakeObservatory" class="text-link-btn">Reset Observatory ↗</button><span id="wakeWindow"></span>
+      </div>
+      <p class="small-copy" id="wakeNewsNote"></p>
+      <div class="wake-review">
+        <div><strong id="wakeAccount"></strong><small id="wakeReview" class="setting-note" role="status"></small></div>
+        <button class="ghost-btn" id="wakeCheck" data-i18n="刷新">刷新</button>
+      </div>
+      <label class="toggle-row" id="wakeFollowRow"><span id="wakeFollowText"></span><input id="wakeFollow" type="checkbox" /></label>
+    </dialog>
+    <dialog id="settingsDialog" class="confirm-dialog settings-dialog" aria-labelledby="settingsTitle">
+      <div class="dialog-heading">
+        <h2 id="settingsTitle" data-i18n="设置">设置</h2>
+        <button class="dialog-close" data-close-dialog="settingsDialog" aria-label="关闭设置" data-i18n-aria-label="关闭设置" autofocus>×</button>
+      </div>
+      <div class="dialog-content">
+        <section class="settings-section language-setting">
+          <span id="languageLabel" data-i18n="语言">语言</span>
+          <div id="languageOptions" class="scope-tabs language-options" role="radiogroup" aria-labelledby="languageLabel">
+            <label class="scope-tab language-option active">
+              <input type="radio" name="language" value="zh-CN" checked />
+              <span lang="zh-CN">简体中文</span>
+            </label>
+            <label class="scope-tab language-option">
+              <input type="radio" name="language" value="en" />
+              <span lang="en">English</span>
+            </label>
+          </div>
+        </section>
+        <section class="settings-section" aria-labelledby="switchSettingsTitle">
+          <div class="settings-section-heading">
+            <h3 id="switchSettingsTitle" data-i18n="账号切换">账号切换</h3>
+            <button id="restartBtn" class="ghost-btn settings-restart" data-i18n="重启 Codex">重启 Codex</button>
+          </div>
+          <label class="toggle-row"><span id="restartAfterSwitchLabel" data-i18n="切换后重启 Codex">切换后重启 Codex</span><input id="restartAfterSwitch" type="checkbox" checked /></label>
+          <label class="toggle-row"><span><span data-i18n="后台自动刷新额度">后台自动刷新额度</span><small class="setting-note" data-i18n="各账号 1–2 小时随机错时更新，额度重置到点自动复核">各账号 1–2 小时随机错时更新，额度重置到点自动复核</small></span><input id="autoRefreshQuota" type="checkbox" checked /></label>
+          <label class="toggle-row"><span><span data-i18n="备用账号定时保活">备用账号定时保活</span><small class="setting-note" data-i18n="启动、唤醒及每 6 小时检查，按需联网续期。额度查询也可能触发续期。">启动、唤醒及每 6 小时检查，按需联网续期。额度查询也可能触发续期。</small></span><input id="tokenKeepAlive" type="checkbox" checked /></label>
+          <div class="wake-settings">
+            <div class="toggle-row">
+              <div>
+                <label for="wakeEnabled"><span data-i18n="定时发送短消息">定时发送短消息</span> <small data-i18n="仅 Plus · 消耗额度">仅 Plus · 消耗额度</small></label>
+                <small class="setting-note"><span id="wakePreview"></span>　<button type="button" class="text-link-btn" id="wakeEdit" aria-controls="wakeEditor" aria-expanded="false" data-i18n="调整">调整</button></small>
+              </div>
+              <input id="wakeEnabled" type="checkbox" aria-describedby="wakePreview" />
+            </div>
+            <div id="wakeEditor" hidden>
+              <div class="wake-controls">
+                <label><span data-i18n="首条">首条</span><input id="wakeStart" type="time" value="06:30" required /></label>
+                <label><span data-i18n="截止">截止</span><input id="wakeEnd" type="time" value="22:00" required /></label>
+                <label><input id="wakeWeekdays" type="checkbox" /><span data-i18n="仅工作日">仅工作日</span></label>
+                <button class="countdown-confirm" id="wakeSave" type="button" data-i18n="确定">确定</button>
+              </div>
+              <small class="setting-note" data-i18n="每 5 小时一次，最多 4 次。只用当前账号，已有窗口时顺延。">每 5 小时一次，最多 4 次。只用当前账号，已有窗口时顺延。</small>
+              <small id="wakeStatus" class="setting-note" role="status"></small>
+            </div>
+          </div>
+          <div id="loginItemControl" hidden>
+            <label class="toggle-row"><span data-i18n="登录时启动">登录时启动</span><input id="launchAtLogin" type="checkbox" /></label>
+            <p id="loginItemStatus" class="small-copy" role="status"></p>
+          </div>
+          <label class="toggle-row"><span data-i18n="额度用尽时自动切换">额度用尽时自动切换</span><input id="autoSwitchOnLimit" type="checkbox" aria-describedby="autoSwitchHelp" /></label>
+          <div class="countdown-setting">
+            <label for="autoSwitchCountdownSeconds" data-i18n="切换倒计时">切换倒计时</label>
+            <div class="countdown-controls">
+              <div class="countdown-input">
+                <button id="countdownDecrease" type="button" data-i18n-aria-label="减少 1 秒" aria-label="减少 1 秒">−</button>
+                <input id="autoSwitchCountdownSeconds" type="number" inputmode="numeric" min="1" max="300" step="1" value="30" required title="1–300 秒" data-i18n-title="1–300 秒" aria-describedby="countdownHelp" />
+                <span data-i18n="秒">秒</span>
+                <button id="countdownIncrease" type="button" data-i18n-aria-label="增加 1 秒" aria-label="增加 1 秒">+</button>
+              </div>
+              <button id="countdownConfirm" class="countdown-confirm" type="button" data-i18n="确定">确定</button>
+            </div>
+          </div>
+          <p id="countdownHelp" class="small-copy countdown-help" role="status" hidden></p>
+          <label data-windows-only class="toggle-row reset-card-setting"><span><span data-i18n="自动使用重置卡">自动使用重置卡</span><small id="autoResetHelp" class="setting-note" data-i18n="无可用账号时，消耗一张卡">无可用账号时，消耗一张卡</small></span><input id="autoResetOnWeeklyLimit" type="checkbox" /></label>
+          <p id="autoRecoveryStatus" class="small-copy" role="status"></p>
+          <details class="local-diagnostics settings-rules">
+            <summary data-i18n="切换规则">切换规则</summary>
+            <p id="autoSwitchHelp" class="small-copy" data-i18n="切换后重启 Codex 并继续原任务；倒计时内可取消。">切换后重启 Codex 并继续原任务；倒计时内可取消。</p>
+            <p class="small-copy" data-i18n="优先顺序：Plus → 有五小时限制的 Business → 仅周额度的 Business → 限制不明确的 Business → 其他套餐。同类优先重置更近、剩余额度更多的账号；无记录账号在同类有重置记录的账号之后尝试。">优先顺序：Plus → 有五小时限制的 Business → 仅周额度的 Business → 限制不明确的 Business → 其他套餐。同类优先重置更近、剩余额度更多的账号；无记录账号在同类有重置记录的账号之后尝试。</p>
+            <p class="small-copy" data-i18n="未重置且剩余不超过 2%，或已确认耗尽的账号会跳过，切换后核验实际额度。其他本地任务运行时暂缓切换。手动暂停、目标预算用完或任务完成后不自动继续；取消后不重试同一次中断。">未重置且剩余不超过 2%，或已确认耗尽的账号会跳过，切换后核验实际额度。其他本地任务运行时暂缓切换。手动暂停、目标预算用完或任务完成后不自动继续；取消后不重试同一次中断。</p>
+            <p data-windows-only class="small-copy" data-i18n="用卡需开启自动切换。所有账号均不可用时，为周额度耗尽的备用账号用卡，用卡前可取消。优先 Plus → 有五小时限制的 Business → 仅周额度的 Business；同类优先最早到期的卡。仅五小时额度用尽不用卡，结果未确认时暂停用卡。">用卡需开启自动切换。所有账号均不可用时，为周额度耗尽的备用账号用卡，用卡前可取消。优先 Plus → 有五小时限制的 Business → 仅周额度的 Business；同类优先最早到期的卡。仅五小时额度用尽不用卡，结果未确认时暂停用卡。</p>
+          </details>
+        </section>
+        <details class="local-diagnostics settings-section">
+          <summary data-i18n="存储与诊断">存储与诊断</summary>
+          <p class="small-copy" data-i18n="登录文件">登录文件</p><p id="currentPath" class="path-copy"></p>
+          <p class="small-copy" data-i18n="账号存储">账号存储</p><button id="storePath" class="path-link" title="打开账号存储目录" data-i18n-title="打开账号存储目录"></button>
+          <p class="small-copy"><span data-i18n="凭证通过">凭证通过</span> <span id="credentialProtection" data-i18n="系统安全存储">系统安全存储</span> <span data-i18n="加密。切换前会备份当前登录信息。">加密。切换前会备份当前登录信息。</span></p>
+          <p class="small-copy" data-i18n="登录失效后，重新登录并保存即可。">登录失效后，重新登录并保存即可。</p>
+          <p id="platformLabel" class="small-copy"></p>
+          <p id="diagnosticsInfo" class="small-copy" role="status" data-i18n="读取中">读取中</p>
+          <button class="ghost-btn" id="copyDiagnostics" data-i18n="复制脱敏诊断报告">复制脱敏诊断报告</button>
+          <textarea readonly hidden id="diagnosticText" rows="6" aria-label="诊断报告" data-i18n-aria-label="诊断报告"></textarea>
+          <p id="recoveryInfo" class="small-copy" hidden></p>
+        </details>
+        <details data-windows-only class="local-diagnostics settings-section">
+          <summary data-i18n="数据说明">数据说明</summary>
+          <p id="quotaModeHint" class="small-copy" data-i18n="后台额度刷新和定时保活可分别关闭。手动查询、自动切换、Windows 订阅检查与更新检查独立运行。">后台额度刷新和定时保活可分别关闭。手动查询、自动切换、Windows 订阅检查与更新检查独立运行。</p>
+
+        </details>
+        <section class="app-about settings-section" aria-label="关于" data-i18n-aria-label="关于">
+          <div class="about-heading"><h3 data-i18n="关于 CapySwitch Plus">关于 CapySwitch Plus</h3><span id="appVersion" class="about-version" data-i18n="版本…">版本…</span></div>
+          <div class="about-actions">
+            <a href="https://github.com/jingzejingjiang/CapySwitch-Plus" data-app-link="github" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+            <button id="checkUpdatesBtn" class="ghost-btn" type="button" data-i18n="检查更新">检查更新</button>
+          </div>
+          <p id="updateStatus" class="small-copy" role="status"></p>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="exportScopeDialog" class="confirm-dialog" aria-labelledby="exportScopeTitle">
+      <form method="dialog">
+        <h3 id="exportScopeTitle" data-i18n="导出账号凭证">导出账号凭证</h3>
+        <p data-i18n="请选择要导出的账号。">请选择要导出的账号。</p>
+        <div class="dialog-actions">
+          <button value="cancel" class="ghost-btn" data-i18n="取消">取消</button>
+          <button value="current" class="ghost-btn" data-i18n="导出当前">导出当前</button>
+          <button value="all" class="primary-btn" data-i18n="导出全部">导出全部</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="transferDialog" class="confirm-dialog" aria-labelledby="transferTitle">
+      <form id="transferForm">
+        <h3 id="transferTitle" data-i18n="导出当前账号">导出当前账号</h3>
+        <p id="transferDescription"></p>
+        <label for="transferPassword" data-i18n="迁移密码（至少 10 个字符）">迁移密码（至少 10 个字符）</label>
+        <input id="transferPassword" class="name-input dialog-input" type="password" minlength="10" maxlength="1024" required autocomplete="off" />
+        <div id="transferConfirmGroup">
+          <label for="transferConfirm" data-i18n="再次输入密码">再次输入密码</label>
+          <input id="transferConfirm" class="name-input dialog-input" type="password" minlength="10" maxlength="1024" autocomplete="off" />
+        </div>
+        <p class="small-copy" data-i18n="凭证有效时可直接使用；过期、撤销或触发验证时仍需官方登录。请妥善保管迁移文件和密码。">凭证有效时可直接使用；过期、撤销或触发验证时仍需官方登录。请妥善保管迁移文件和密码。</p>
+        <p id="transferError" class="transfer-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="transferCancel" type="button" class="ghost-btn" data-i18n="取消">取消</button>
+          <button id="transferSubmit" type="submit" class="primary-btn" data-i18n="选择保存位置">选择保存位置</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="renameDialog" class="confirm-dialog rename-dialog">
+      <form method="dialog">
+        <h3 data-i18n="重命名账号">重命名账号</h3>
+        <input id="renameInput" class="name-input dialog-input" autocomplete="off" />
+        <div class="dialog-actions">
+          <button value="cancel" class="ghost-btn" data-i18n="取消">取消</button>
+          <button id="renameOk" value="ok" class="primary-btn" data-i18n="保存">保存</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirmDialog" class="confirm-dialog">
+      <form method="dialog">
+        <h3 id="confirmTitle" data-i18n="确认操作">确认操作</h3>
+        <p id="confirmBody"></p>
+        <div class="dialog-actions">
+          <button value="cancel" class="ghost-btn" data-i18n="取消">取消</button>
+          <button id="confirmOk" value="ok" class="danger-btn" data-i18n="删除">删除</button>
+        </div>
+      </form>
+    </dialog>
+    <script src="./locales/en.js"></script>
+    <script src="./i18n.js"></script>
+    <script src="./shared-quota.js"></script>
+    <script src="./login-item-ui.js"></script>
+    <script type="module" src="./app.mjs"></script>
+    <script src="./updates.js"></script>
+    <script src="./glass.js"></script>
+  </body>
+</html>
