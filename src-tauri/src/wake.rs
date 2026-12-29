@@ -13,6 +13,10 @@ const MIN: i64 = 60_000;
 const DAY: i64 = 1440 * MIN;
 const FIVE: i64 = 300 * MIN;
 const BJT: i64 = 480 * MIN;
+// A failed probe, a busy account or a short outage may clear up long before the
+// next five-hour slot, so keep retrying inside the slot instead of burning it.
+const RETRY: i64 = 5 * MIN;
+const RETRIES: i64 = 12;
 
 #[derive(Default)]
 pub struct Wake {
@@ -259,7 +263,9 @@ impl Core {
         self.store.edit(|idx| {
             let row = &mut idx["accounts"][i];
             row["wakeWait"] = json!(wait);
-            if result != "active" {
+            // A deferred wait or a retry keeps the slot open; only a final
+            // result moves the per-account ledger forward.
+            if !matches!(result, "active" | "retry") {
                 let last = row["wakeRun"]["at"].as_i64().unwrap_or(0);
                 let same_day = (at + BJT).div_euclid(DAY) == (last + BJT).div_euclid(DAY);
                 let n = if same_day {
@@ -273,6 +279,21 @@ impl Core {
             }
             Ok(())
         })
+    }
+    fn wake_retry(&mut self, id: &str, slot: i64) -> Result<i64> {
+        let i = self.store.pos(id)?;
+        let mut tries = 0;
+        self.store.edit(|idx| {
+            let row = &mut idx["accounts"][i];
+            tries = if row["wakeRetry"]["at"].as_i64() == Some(slot) {
+                row["wakeRetry"]["n"].as_i64().unwrap_or(0) + 1
+            } else {
+                1
+            };
+            row["wakeRetry"] = json!({"at":slot,"n":tries});
+            Ok(())
+        })?;
+        Ok(tries)
     }
     fn wake_plan(&mut self, t: i64, status: &'static str) {
         let candidate = self.wake_candidate(t);
@@ -446,16 +467,20 @@ impl Core {
             self.changed();
             return;
         }
-        let action = self
-            .wake_check_with(&id, t, ms, |core, id| core.online(id, Query::Wake), launch)
-            .unwrap_or(Action::Skip("unknown"));
+        let action =
+            self.wake_check_with(&id, t, ms, |core, id| core.online(id, Query::Wake), launch);
         let (reason, wait) = match action {
-            Action::Wait(reset) => ("active", reset),
-            Action::Skip(reason) => (reason, 0),
-            Action::Send => {
+            Ok(Action::Wait(reset)) => ("active", reset),
+            Ok(Action::Skip(reason)) => (reason, 0),
+            Ok(Action::Send) => {
                 self.wake_plan(t, "pending");
                 return;
             }
+            // The probe failed without an answer: keep the slot and try again.
+            Err(_) => match self.wake_retry(&id, due) {
+                Ok(n) if n <= RETRIES => ("retry", t + RETRY),
+                _ => ("unknown", 0),
+            },
         };
         if self.wake_record(&id, t, reason, wait).is_err() {
             self.schedule.wake.next = t + FIVE;
@@ -479,6 +504,37 @@ mod tests {
         assert!(!has_reply(&dir));
         std::fs::write(&file, "OK\r\n").unwrap();
         assert!(has_reply(&dir));
+    }
+    #[test]
+    fn failed_probe_keeps_the_slot_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Core::new(
+            None,
+            crate::engine::Profile {
+                home: dir.path().join("home"),
+                app_data: dir.path().join("app"),
+                isolated: false,
+                verify: false,
+                vault: None,
+            },
+            std::sync::mpsc::channel().0,
+            Default::default(),
+        );
+        std::fs::create_dir_all(&c.store.root).unwrap();
+        let t = midnight() + 390 * MIN;
+        c.store.index["accounts"] = json!([{"id":"a","identity":{"planType":"plus"}}]);
+        c.store.index["activeAccountId"] = json!("a");
+        c.update_settings(json!({"wakeEnabled":true})).unwrap();
+        c.wake_record("a", t, "retry", t + RETRY).unwrap();
+        // A retry must not consume the slot or move the ledger forward.
+        assert!(c.store.rows()[0]["wakeRun"].is_null());
+        assert_eq!(c.store.rows()[0]["wakeWait"], json!(t + RETRY));
+        assert_eq!(c.wake_retry("a", t).unwrap(), 1);
+        assert_eq!(c.wake_retry("a", t).unwrap(), 2);
+        assert_eq!(c.wake_retry("a", t + RETRY).unwrap(), 1);
+        let row = c.store.rows()[0].clone();
+        assert_eq!(c.wake_for(&row, t + 10), Some(t + RETRY));
+        assert_eq!(c.wake_for(&row, t + RETRY), Some(t + RETRY));
     }
     #[test]
     fn late_catch_up_does_not_send_again_at_the_next_minute() {

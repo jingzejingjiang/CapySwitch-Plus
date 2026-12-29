@@ -6,7 +6,7 @@ const PLATFORM: &str = if cfg!(windows) { "win32" } else { "darwin" };
 impl Core {
     pub fn settings(&self) -> V {
         let mut s = self.store.index["settings"].clone();
-        if cfg!(target_os = "macos") && !self.store.profile.isolated {
+        if !self.store.profile.isolated && !self.store.profile.verify {
             if let Ok(v) = self.ui("autostart", json!([])) {
                 s["launchAtLogin"] =
                     json!(v["openAtLogin"] == true || v["status"] == "requires-approval");

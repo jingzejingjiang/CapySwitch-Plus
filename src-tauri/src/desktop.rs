@@ -204,6 +204,7 @@ pub fn foreground(app: &AppHandle, op: &str, a: &V) -> Result<V> {
             {
                 use tauri_plugin_autostart::ManagerExt;
                 let startup = app.autolaunch();
+                let name = app.package_info().name.clone();
                 if let Some(set) = a[0].as_bool() {
                     (if set {
                         startup.enable()
@@ -211,8 +212,15 @@ pub fn foreground(app: &AppHandle, op: &str, a: &V) -> Result<V> {
                         startup.disable()
                     })
                     .map_err(|_| "无法设置启动项。")?;
+                    if set {
+                        crate::win_startup::allow(&name);
+                    }
                 }
-                return Ok(json!({"openAtLogin":startup.is_enabled().unwrap_or(false)}));
+                let registered = startup.is_enabled().unwrap_or(false);
+                // The Run key can stay while Task Manager or Settings blocks it.
+                let blocked = registered && crate::win_startup::blocked(&name);
+                return Ok(json!({"openAtLogin":registered && !blocked,
+                    "registered":registered,"status":if blocked {"blocked"} else {"ok"}}));
             }
         }
         "visible" => {

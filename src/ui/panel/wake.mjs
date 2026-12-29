@@ -85,14 +85,15 @@ export function renderWake(snapshot) {
   const w = snapshot?.wakeStatus;
   const labels = {
     pending: t("请求待确认"), sent: t("已发送，窗口待确认"), confirmed: t("已确认新窗口"), active: t("等待本轮到期"), account: t("请登录并保存 Plus 账号"),
-    cli: t("请求失败，请检查 Codex CLI"), unknown: t("额度未核实，已跳过"), blocked: t("额度受限，已跳过"),
+    cli: t("请求失败，请检查 Codex CLI"), unknown: t("额度未核实，已跳过"), retry: t("额度未核实，稍后重试"), blocked: t("额度受限，已跳过"),
     weekly: t("周额度用尽"), changed: t("状态已变更"), storage: t("保存失败，已暂停")
   };
   els.wakeStatus.textContent = [w?.state === "storage" ? labels.storage : "", s.wakeEnabled && w?.next ? t("下次检查 {0}", bj(w.next)) : "",
     s.wakeEnabled && w?.state === "active" ? labels.active : "",
+    s.wakeEnabled && w?.state === "retry" ? labels.retry : "",
     w?.lastAt ? bj(w.lastAt) + " " + (labels[w.result] || "—") : "",
     s.wakeEnabled && w?.state === "account" ? labels.account : "",
-    t("请保留托盘。开机或唤醒较晚时，只补查时段内最近一次。")].filter(Boolean).join(" · ");
+    s.wakeEnabled ? t("请保留托盘。开机或唤醒较晚时，只补查时段内最近一次。") : ""].filter(Boolean).join(" · ");
   if (el("Dialog").open) showNews(snapshot);
 }
 

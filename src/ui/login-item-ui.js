@@ -14,8 +14,12 @@
     label.textContent = t(label.dataset.i18n);
     checked = snapshot.settings?.launchAtLogin === true;
     toggle.checked = checked;
-    status.textContent = snapshot.settings?.launchAtLoginStatus === "requires-approval"
-      ? t("请在系统设置 → 通用 → 登录项中允许启动。") : "";
+    const state = snapshot.settings?.launchAtLoginStatus;
+    status.textContent = state === "requires-approval"
+      ? t("请在系统设置 → 通用 → 登录项中允许启动。")
+      : state === "blocked"
+        ? t("Windows 已禁用此启动项，请在任务管理器 → 启动 中启用。")
+        : "";
     status.hidden = !status.textContent;
   }
   if (supported) toggle.addEventListener("change", async () => {
