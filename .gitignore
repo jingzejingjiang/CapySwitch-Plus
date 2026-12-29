@@ -18,8 +18,11 @@ auth.json
 *.keychain
 *.codexauth
 accounts.json
+pair.json
+*.once
 auth.json.*
 config.toml.codexauth-backup-*
+*.bak-*
 *.sqlite
 *.sqlite-*
 src-tauri/target/

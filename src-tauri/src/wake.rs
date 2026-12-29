@@ -1,5 +1,7 @@
 //! Beijing wall-clock slots, driven by the existing native scheduler.
 mod standby;
+#[cfg(all(windows, feature = "plus-workers"))]
+pub(crate) mod workers;
 use crate::{auth::*, engine::Core, login, online::Query, services, Result};
 use serde_json::{json, Value as V};
 use std::{

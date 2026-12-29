@@ -7,7 +7,7 @@ use std::{
     sync::{atomic::AtomicU64, mpsc, Arc},
 };
 
-struct Rpc<R, W> {
+pub(super) struct Rpc<R, W> {
     input: R,
     output: W,
 }
@@ -31,7 +31,7 @@ impl<R: BufRead, W: Write> Rpc<R, W> {
         }
         Ok(msg)
     }
-    fn call(&mut self, id: u32, method: &str, params: V) -> Result<V> {
+    pub(super) fn call(&mut self, id: u32, method: &str, params: V) -> Result<V> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
         loop {
             let mut msg = self.read()?;
@@ -43,7 +43,7 @@ impl<R: BufRead, W: Write> Rpc<R, W> {
             }
         }
     }
-    fn prepare(&mut self, login: V, dir: &Path) -> Result<String> {
+    fn prepare(&mut self, login: V, dir: &Path, full_access: bool) -> Result<String> {
         self.call(1,"initialize",json!({"clientInfo":{"name":"capyswitch_plus","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
         self.send(json!({"method":"initialized"}))?;
         if self.call(2, "account/login/start", login)?["type"] != "chatgptAuthTokens" {
@@ -53,10 +53,18 @@ impl<R: BufRead, W: Write> Rpc<R, W> {
         if account["account"]["type"] != "chatgpt" || plan(&account["account"]) != "plus" {
             return Err("无法确认 Plus。".into());
         }
-        let thread=self.call(4,"thread/start",json!({
-            "model":"gpt-5.6-luna","ephemeral":true,"approvalPolicy":"never","sandbox":"read-only",
-            "cwd":dir,"config":{"model_reasoning_effort":"low","project_doc_max_bytes":0,"web_search":"disabled","features.shell_tool":false}
-        }))?;
+        let params = if full_access {
+            json!({
+                "model":"gpt-5.6-luna","ephemeral":true,"approvalPolicy":"never","sandbox":"danger-full-access",
+                "cwd":dir,"config":{"model_reasoning_effort":"medium"}
+            })
+        } else {
+            json!({
+                "model":"gpt-5.6-luna","ephemeral":true,"approvalPolicy":"never","sandbox":"read-only",
+                "cwd":dir,"config":{"model_reasoning_effort":"low","project_doc_max_bytes":0,"web_search":"disabled","features.shell_tool":false}
+            })
+        };
+        let thread = self.call(4, "thread/start", params)?;
         let id = text(&thread["thread"]["id"]);
         if id.is_empty() || thread["model"] != "gpt-5.6-luna" {
             return Err("临时会话不可用。".into());
@@ -64,17 +72,28 @@ impl<R: BufRead, W: Write> Rpc<R, W> {
         Ok(id.to_owned())
     }
     fn prompt(&mut self, id: &str) -> Result<()> {
+        let answer = self.answer(
+            id,
+            "Reply only OK. Do not use tools or read any files.",
+            "low",
+        )?;
+        if !answer.eq_ignore_ascii_case("OK") {
+            return Err("未确认回复。".into());
+        }
+        Ok(())
+    }
+    pub(super) fn answer(&mut self, id: &str, task: &str, effort: &str) -> Result<String> {
         let turn = self.call(
             5,
             "turn/start",
-            json!({"threadId":id,"effort":"low",
-            "input":[{"type":"text","text":"Reply only OK. Do not use tools or read any files."}]}),
+            json!({"threadId":id,"effort":effort,
+            "input":[{"type":"text","text":task}]}),
         )?;
         let turn_id = text(&turn["turn"]["id"]);
         if turn_id.is_empty() {
             return Err("无效会话。".into());
         }
-        let mut ok = false;
+        let mut answer = String::new();
         loop {
             let msg = self.read()?;
             let p = &msg["params"];
@@ -85,11 +104,13 @@ impl<R: BufRead, W: Write> Rpc<R, W> {
                 "item/completed"
                     if p["turnId"] == turn_id && p["item"]["type"] == "agentMessage" =>
                 {
-                    ok = text(&p["item"]["text"]).trim().eq_ignore_ascii_case("OK");
+                    if p["item"]["phase"] != "commentary" {
+                        answer = text(&p["item"]["text"]).trim().to_owned();
+                    }
                 }
                 "turn/completed" if p["turn"]["id"] == turn_id => {
-                    return if ok && p["turn"]["status"] == "completed" {
-                        Ok(())
+                    return if !answer.is_empty() && p["turn"]["status"] == "completed" {
+                        Ok(answer)
                     } else {
                         Err("未确认回复。".into())
                     }
@@ -108,6 +129,39 @@ pub(super) fn start(
     revision: u64,
     send: bool,
 ) -> Result<Running> {
+    launch_session(
+        root,
+        auth,
+        account,
+        signal,
+        revision,
+        90_000,
+        None,
+        false,
+        move |rpc, id| {
+            if send {
+                rpc.prompt(id)
+            } else {
+                Ok(())
+            }
+        },
+    )
+}
+
+type Session = Rpc<BufReader<std::process::ChildStdout>, std::process::ChildStdin>;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_session(
+    root: &Path,
+    auth: &Auth,
+    account: &str,
+    signal: Arc<AtomicU64>,
+    revision: u64,
+    timeout: i64,
+    work_dir: Option<&Path>,
+    full_access: bool,
+    run: impl FnOnce(&mut Session, &str) -> Result<()> + Send + 'static,
+) -> Result<Running> {
     if plan(&auth.identity) != "plus"
         || text(&auth.identity["userId"]).is_empty()
         || auth.expires <= ms() + 120_000
@@ -116,22 +170,26 @@ pub(super) fn start(
     }
     let login = json!({"type":"chatgptAuthTokens","accessToken":auth.parsed["tokens"]["access_token"],
         "chatgptAccountId":auth.identity["userId"], "chatgptPlanType":"plus"});
+    // Keep the disposable CODEX_HOME isolated so removing temp auth never deletes project files.
     let cwd = tempfile::Builder::new()
         .prefix("login-wake-")
         .tempdir_in(root.join("login-sessions"))?;
     let path = cwd.path().to_owned();
-    let work = path.join("work");
-    crate::data::mkdir(&work)?;
+    let work = if let Some(dir) = work_dir {
+        dir.to_owned()
+    } else {
+        let w = path.join("work");
+        crate::data::mkdir(&w)?;
+        w
+    };
     let mut cmd = clean_command()?;
-    // CLI helper processes briefly inherit the parent's working directory on Windows.
-    // Keep that handle out of the disposable home. The thread itself uses empty work/.
     cmd.env("CODEX_SQLITE_HOME", &path).args([
         "-c",
         "cli_auth_credentials_store=\"ephemeral\"",
         "-c",
         "analytics.enabled=false",
-        "-c",
-        "features.shell_tool=false",
+        // An ephemeral home must not start a plugin Git sync. Its descendants
+        // can keep the caller's pipes and the temporary home open after exit.
         "--disable",
         "apps",
         "--disable",
@@ -142,12 +200,24 @@ pub(super) fn start(
         "multi_agent",
         "--disable",
         "memories",
-        "-c",
-        "web_search=\"disabled\"",
     ]);
-    let child = services::start_server(cmd, &path, &root.join("login-sessions"))?;
+    if !full_access {
+        cmd.args([
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "web_search=\"disabled\"",
+        ]);
+    }
+    let sessions = root.join("login-sessions");
+    let server_cwd = if full_access {
+        work.as_path()
+    } else {
+        &sessions
+    };
+    let child = services::start_server(cmd, &path, server_cwd)?;
     let (tx, rx) = mpsc::channel();
-    let deadline = ms() + 90_000;
+    let deadline = ms() + timeout;
     let mut running = Running {
         child,
         cwd,
@@ -163,14 +233,11 @@ pub(super) fn start(
     std::thread::Builder::new()
         .name("plus-stdio".into())
         .spawn(move || {
-            let done = rpc.prepare(login, &work).and_then(|id| {
+            let done = rpc.prepare(login, &work, full_access).and_then(|id| {
                 if signal.load(Ordering::SeqCst) != revision || ms() >= deadline {
                     return Err("已取消。".into());
                 }
-                if !send {
-                    return Ok(());
-                }
-                rpc.prompt(&id)
+                run(&mut rpc, &id)
             });
             drop(rpc);
             let _ = tx.send(done);
@@ -181,6 +248,37 @@ pub(super) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_uses_only_completed_answer_for_its_own_turn() {
+        let item = |thread: &str, turn: &str, phase: &str, content: &str| {
+            json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,
+                "item":{"type":"agentMessage","phase":phase,"text":content}}})
+        };
+        let messages = [
+            json!({"id":5,"result":{"turn":{"id":"job"}}}),
+            item("mine","job","final_answer","核对结果"),
+            item("other","job","final_answer","other thread"),
+            item("mine","wrong","final_answer","other turn"),
+            item("mine","job","commentary","progress"),
+            json!({"method":"turn/completed","params":{"threadId":"mine","turn":{"id":"job","status":"completed"}}}),
+        ].map(|v| v.to_string()).join("\n");
+        let mut rpc = Rpc {
+            input: std::io::Cursor::new(messages.as_bytes()),
+            output: Vec::new(),
+        };
+        assert_eq!(
+            rpc.answer("mine", "只做核对", "medium").unwrap(),
+            "核对结果"
+        );
+        let request: V = serde_json::from_slice(&rpc.output).unwrap();
+        assert_eq!(request["params"]["input"][0]["text"], "只做核对");
+        let failed = messages.replace("\"status\":\"completed\"", "\"status\":\"failed\"");
+        let mut rpc = Rpc {
+            input: std::io::Cursor::new(failed.as_bytes()),
+            output: Vec::new(),
+        };
+        assert!(rpc.answer("mine", "只做核对", "medium").is_err());
+    }
     #[test]
     fn mock_turn_requires_matching_reply_and_no_tools() {
         let wire = |content: &str| Rpc {

@@ -56,6 +56,7 @@ windows-sys = {version="0.61",features= ["Win32_Security_Cryptography", "Win32_F
 winreg = "0.56"
 tauri-plugin-autostart = "2"
 [features]
+plus-workers = []
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 [profile.release]

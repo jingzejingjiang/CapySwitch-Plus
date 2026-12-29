@@ -557,6 +557,13 @@ fn startup_error(app: &AppHandle, msg: &str) {
         .show(move |_| exit(&handle, 1));
 }
 pub fn launch() {
+    #[cfg(all(windows, feature = "plus-workers"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--plus-workers")
+    {
+        std::process::exit(crate::wake::workers::cli(|| profile(None, true)));
+    }
     let has = |flag: &str| std::env::args_os().any(|arg| arg == flag);
     if has("--verify-store") {
         std::process::exit(verify_store())
