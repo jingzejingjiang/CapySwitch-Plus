@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod adapter;
+mod ai_control;
 mod auth;
 mod crypto;
 mod data;
 mod desktop;
 mod engine;
 mod error;
+mod isolation;
 mod login;
 mod notices;
 mod online;
@@ -20,6 +23,7 @@ mod state;
 mod store;
 mod switching;
 mod tray;
+mod updater_atomic;
 mod updates;
 mod wake;
 mod windows;
