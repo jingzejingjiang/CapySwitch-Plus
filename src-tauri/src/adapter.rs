@@ -175,9 +175,8 @@ impl AdapterRegistry {
     }
 
     pub fn get_required(&self, id: &str) -> Result<Arc<dyn ToolAdapter>> {
-        self.get(id).ok_or_else(|| {
-            Fail::new("ADAPTER_NOT_FOUND", "Requested adapter is not registered.")
-        })
+        self.get(id)
+            .ok_or_else(|| Fail::new("ADAPTER_NOT_FOUND", "Requested adapter is not registered."))
     }
 
     pub fn descriptors(&self) -> Vec<AdapterDescriptor> {
@@ -279,10 +278,8 @@ mod tests {
         }
 
         fn verify_instance(&self, instance_id: &str) -> Result<AdapterOutcome> {
-            Ok(
-                AdapterOutcome::ok("verified", "dual roots verified", true)
-                    .with_data(json!({ "instanceId": instance_id })),
-            )
+            Ok(AdapterOutcome::ok("verified", "dual roots verified", true)
+                .with_data(json!({ "instanceId": instance_id })))
         }
 
         fn prepare_instance(&self, _instance_id: &str, _label: &str) -> Result<AdapterOutcome> {

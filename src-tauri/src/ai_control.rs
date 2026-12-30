@@ -249,7 +249,10 @@ pub fn sanitize_account_value(raw: &Value) -> SafeAccountSummary {
             .unwrap_or("unnamed")
             .to_owned(),
         adapter_id: s("adapterId", "adapter_id").unwrap_or_else(|| "codex".to_owned()),
-        tier: raw.get("tier").and_then(Value::as_str).map(ToOwned::to_owned),
+        tier: raw
+            .get("tier")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         active: b("active", "active"),
         healthy: b("healthy", "healthy"),
         quota_remaining_pct,
@@ -452,7 +455,10 @@ pub fn parse_control_args_strict(
                 saw_json = true;
                 i += 1;
             }
-            "--adapter" | "--instance" | "--codex-home" | "--electron-dir"
+            "--adapter"
+            | "--instance"
+            | "--codex-home"
+            | "--electron-dir"
             | "--expected-auth-sha256" => {
                 if flags.contains_key(token) {
                     return Some(Err(ControlResponse::err(
@@ -780,14 +786,31 @@ mod tests {
 
         let cases: &[(&[&str], &str)] = &[
             (
-                &["app", "--ai-control", "list_accounts", "--ai-control", "get_status"],
+                &[
+                    "app",
+                    "--ai-control",
+                    "list_accounts",
+                    "--ai-control",
+                    "get_status",
+                ],
                 "DUPLICATE_FLAG",
             ),
             (&["app", "--ai-control"], "MISSING_OPERATION"),
             (&["app", "--ai-control", "--json"], "MISSING_OPERATION"),
-            (&["app", "--ai-control", "drop_db", "--json"], "UNKNOWN_OPERATION"),
             (
-                &["app", "--ai-control", "list_accounts", "--adapter", "a", "--adapter", "b"],
+                &["app", "--ai-control", "drop_db", "--json"],
+                "UNKNOWN_OPERATION",
+            ),
+            (
+                &[
+                    "app",
+                    "--ai-control",
+                    "list_accounts",
+                    "--adapter",
+                    "a",
+                    "--adapter",
+                    "b",
+                ],
                 "DUPLICATE_FLAG",
             ),
             (
@@ -795,7 +818,14 @@ mod tests {
                 "MISSING_FLAG_VALUE",
             ),
             (
-                &["app", "--ai-control", "switch_account", "--adapter", "--instance", "acc-1"],
+                &[
+                    "app",
+                    "--ai-control",
+                    "switch_account",
+                    "--adapter",
+                    "--instance",
+                    "acc-1",
+                ],
                 "MISSING_FLAG_VALUE",
             ),
             (
@@ -803,7 +833,13 @@ mod tests {
                 "INVALID_FLAG_VALUE",
             ),
             (
-                &["app", "--ai-control", "switch_account", "--adapter", "codex"],
+                &[
+                    "app",
+                    "--ai-control",
+                    "switch_account",
+                    "--adapter",
+                    "codex",
+                ],
                 "MISSING_REQUIRED_FLAG",
             ),
             (
@@ -837,11 +873,7 @@ mod tests {
                 .expect("should return Some")
                 .expect_err("should fail");
             assert!(!err.ok);
-            assert_eq!(
-                err.code.as_deref(),
-                Some(*expected_code),
-                "args={args:?}"
-            );
+            assert_eq!(err.code.as_deref(), Some(*expected_code), "args={args:?}");
             let json_str = serde_json::to_string(&err).unwrap();
             assert!(json_str.contains(expected_code));
         }

@@ -73,9 +73,12 @@ fn validate_transaction_id(tx_id: &str) -> Result<&str> {
 }
 
 fn target_parent_dir(live_bin: &Path) -> Result<&Path> {
-    let parent = live_bin
-        .parent()
-        .ok_or_else(|| Fail::new("UPDATE_BAD_TARGET", "target binary has no parent directory."))?;
+    let parent = live_bin.parent().ok_or_else(|| {
+        Fail::new(
+            "UPDATE_BAD_TARGET",
+            "target binary has no parent directory.",
+        )
+    })?;
     if parent.as_os_str().is_empty() {
         Ok(Path::new("."))
     } else {
@@ -465,10 +468,7 @@ mod tests {
         assert_eq!(fs::read(&live).unwrap(), b"v1-original");
         assert!(!dir.path().join(".app.exe.swap.tx-3").exists());
         assert!(!dir.path().join(".app.exe.restore.tx-3").exists());
-        assert_eq!(
-            list_dir_names(&backup),
-            vec!["app.exe.bak.tx-3".to_owned()]
-        );
+        assert_eq!(list_dir_names(&backup), vec!["app.exe.bak.tx-3".to_owned()]);
     }
 
     #[test]
@@ -479,7 +479,10 @@ mod tests {
         let lower = sha256_file(&staged).unwrap();
         let upper = lower.to_ascii_uppercase();
 
-        assert_eq!(verify_artifact_sha256(&staged, &upper, Some(13)).unwrap(), lower);
+        assert_eq!(
+            verify_artifact_sha256(&staged, &upper, Some(13)).unwrap(),
+            lower
+        );
         assert_eq!(
             verify_artifact_sha256(&staged, &format!("  {upper}\n"), None).unwrap(),
             lower
@@ -494,15 +497,21 @@ mod tests {
         let hash = sha256_file(&staged).unwrap();
 
         assert_eq!(
-            verify_artifact_sha256(&staged, "abcd", None).unwrap_err().code,
+            verify_artifact_sha256(&staged, "abcd", None)
+                .unwrap_err()
+                .code,
             "UPDATE_BAD_HASH_FORMAT"
         );
         assert_eq!(
-            verify_artifact_sha256(&staged, &"z".repeat(64), None).unwrap_err().code,
+            verify_artifact_sha256(&staged, &"z".repeat(64), None)
+                .unwrap_err()
+                .code,
             "UPDATE_BAD_HASH_FORMAT"
         );
         assert_eq!(
-            verify_artifact_sha256(&staged, &hash, Some(4)).unwrap_err().code,
+            verify_artifact_sha256(&staged, &hash, Some(4))
+                .unwrap_err()
+                .code,
             "UPDATE_SIZE_MISMATCH"
         );
         assert_eq!(
@@ -512,7 +521,9 @@ mod tests {
             "ENOENT"
         );
         assert_eq!(
-            verify_artifact_sha256(dir.path(), &hash, None).unwrap_err().code,
+            verify_artifact_sha256(dir.path(), &hash, None)
+                .unwrap_err()
+                .code,
             "UPDATE_NOT_FILE"
         );
     }
@@ -587,8 +598,8 @@ mod tests {
             transaction_id: "tx-fresh".to_owned(),
         };
 
-        let err = atomic_swap_with_rollback(&live, &staged, &backup, &manifest, |_| true)
-            .unwrap_err();
+        let err =
+            atomic_swap_with_rollback(&live, &staged, &backup, &manifest, |_| true).unwrap_err();
         assert_eq!(err.code, "UPDATE_LIVE_MISSING");
         assert!(!backup.exists());
         assert!(!live.exists());

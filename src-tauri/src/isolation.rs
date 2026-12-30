@@ -82,17 +82,17 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 fn strip_verbatim_prefix(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
         format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix("//?/unc/") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else if let Some(rest) = raw.strip_prefix("//?/") {
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
         rest.to_owned()
     } else {
         raw.to_owned()
@@ -385,23 +385,27 @@ pub fn verify_dual_roots(cfg: &DualRootConfig, probe_time: SystemTime) -> DualRo
         );
     }
 
-    let (mut codex, codex_canon) =
-        match inspect_root("codex_home", &cfg.codex_home, probe_time, cfg.max_stale_secs) {
-            Ok(pair) => pair,
-            Err(check) => {
-                let reason = if check.exists && check.is_dir {
-                    "codex_home_canonicalize_failed"
-                } else {
-                    "codex_home_missing"
-                };
-                let electron = missing_root_check(
-                    "electron_user_data",
-                    &cfg.electron_user_data,
-                    "skipped due to codex_home failure",
-                );
-                return failed_report(&cfg.instance_id, check, electron, reason);
-            }
-        };
+    let (mut codex, codex_canon) = match inspect_root(
+        "codex_home",
+        &cfg.codex_home,
+        probe_time,
+        cfg.max_stale_secs,
+    ) {
+        Ok(pair) => pair,
+        Err(check) => {
+            let reason = if check.exists && check.is_dir {
+                "codex_home_canonicalize_failed"
+            } else {
+                "codex_home_missing"
+            };
+            let electron = missing_root_check(
+                "electron_user_data",
+                &cfg.electron_user_data,
+                "skipped due to codex_home failure",
+            );
+            return failed_report(&cfg.instance_id, check, electron, reason);
+        }
+    };
 
     let (electron, electron_canon) = match inspect_root(
         "electron_user_data",
